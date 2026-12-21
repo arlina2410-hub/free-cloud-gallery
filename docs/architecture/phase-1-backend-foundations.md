@@ -173,8 +173,9 @@ Tables:
   and mutation application are split so queue reconciliation can perform all checks outside the
   transaction and commit status updates plus work completion atomically. Reconciliation reports the
   actual successful check count on mid-run gateway failure and applies no partial mutation.
-  `RemoteDeleteService` deletes remote content only when explicitly requested, re-reads current
-  status inside the persistence transaction, and marks `DELETED_REMOTE` only after gateway success.
+  `RemoteDeleteService` deletes remote content only when explicitly requested, requires the
+  destination to advertise `canDelete`, re-reads current status inside the persistence transaction,
+  and marks `DELETED_REMOTE` only after gateway success.
 - `QueuePumpWorker` runs one bounded pump, schedules/cancels the next wakeup, and retries only
   unexpected infrastructure errors (bounded). `OrchestratorQueueWorkRunner` computes the next
   retry/lease/constraint wakeup delay. `BackupWorkScheduler` enqueues immediate unique work with

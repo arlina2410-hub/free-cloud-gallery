@@ -324,6 +324,17 @@ class RemoteDeleteService(
         if (existing.status == RemoteBackupStatus.DELETED_REMOTE) {
             return DeleteResult.AlreadyDeleted(existing)
         }
+        val destination = database.destinationDao().getById(existing.destinationId.value)?.toModel()
+            ?: return DeleteResult.Failed(
+                category = ErrorCategory.DESTINATION_UNAVAILABLE,
+                detail = "Remote deletion destination was not found",
+            )
+        if (!destination.capabilities.canDelete) {
+            return DeleteResult.Failed(
+                category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                detail = "Destination does not support remote deletion",
+            )
+        }
         return when (val result = gateway.deleteRemote(existing.remoteReference)) {
             is GatewayResult.Failure -> DeleteResult.Failed(
                 category = result.error.category,

@@ -1546,6 +1546,30 @@ class CoreDataIntegrationTest {
     }
 
     @Test
+    fun explicitRemoteDeleteHonoursDestinationCapability() = runTest {
+        val f = Fixture()
+        val bytes = "no delete capability".toByteArray()
+        val local = testLocalItem(id = "local-no-delete", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+
+        val noDelete = f.destination.copy(
+            capabilities = f.destination.capabilities.copy(canDelete = false),
+        )
+        f.db.destinationDao().upsert(noDelete.toEntity())
+
+        val result = f.remoteDeleteService.deleteRemoteExplicitly(backup.id)
+        assertThat(result).isInstanceOf(RemoteDeleteService.DeleteResult.Failed::class.java)
+        assertThat((result as RemoteDeleteService.DeleteResult.Failed).category)
+            .isEqualTo(ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE)
+        assertThat(f.gateway.deleteCallCount).isEqualTo(0)
+        assertThat(f.remoteRepo.getById(backup.id)!!.status).isEqualTo(RemoteBackupStatus.CONFIRMED)
+        assertThat(f.localRepo.getById(local.id)).isNotNull()
+        assertThat(f.content.files[local.id.value]!!.present).isTrue()
+    }
+
+    @Test
     fun concurrentRemoteDeleteRereadsStatusInsideTransaction() = runTest {
         val f = Fixture()
         val bytes = "concurrent delete".toByteArray()
