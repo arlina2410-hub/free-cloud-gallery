@@ -297,4 +297,37 @@ class PolicyAndPreflightTest {
         )
         assertThat((noDownload as PreflightOutcome.Blocked).category).isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
     }
+
+    @Test
+    fun restorePreflightRequiresDownloadCapabilityNotUploadOrActiveWork() {
+        val remote = backup()
+        val downloadOnly = destination(
+            canPost = false,
+            canUpload = false,
+            canDownload = true,
+            active = false,
+        )
+        assertThat(downloadOnly.canAcceptNewWork).isFalse()
+        assertThat(
+            RestorePreflight.evaluate(RestorePreflightInput(remote, downloadOnly, availableStorageBytes = 10_000)),
+        ).isEqualTo(PreflightOutcome.Ready)
+        assertThat(
+            DestinationSelectionPolicy.validateForRestore(
+                kind = DestinationKind.PRIVATE_CHANNEL,
+                membershipConfirmed = true,
+                canDownloadOriginal = true,
+                availability = DestinationAvailability.AVAILABLE,
+            ).selectable,
+        ).isTrue()
+        val unverifiedMembership = RestorePreflight.evaluate(
+            RestorePreflightInput(remote, downloadOnly.copy(membershipConfirmed = false), 10_000),
+        )
+        assertThat((unverifiedMembership as PreflightOutcome.Blocked).category)
+            .isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
+        val unavailable = RestorePreflight.evaluate(
+            RestorePreflightInput(remote, downloadOnly.copy(availability = DestinationAvailability.UNAVAILABLE), 10_000),
+        )
+        assertThat((unavailable as PreflightOutcome.Blocked).category)
+            .isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
+    }
 }

@@ -100,4 +100,25 @@ object DestinationSelectionPolicy {
             DestinationSelectionValidation.denied("Destination is not available")
         else -> DestinationSelectionValidation.allowed()
     }
+
+    /**
+     * Download-only restore validation. Restoring an existing backup needs verified ownership,
+     * availability and original-file retrieval — not posting/upload capability on the destination.
+     */
+    fun validateForRestore(
+        kind: DestinationKind,
+        membershipConfirmed: Boolean,
+        canDownloadOriginal: Boolean,
+        availability: DestinationAvailability,
+    ): DestinationSelectionValidation = when {
+        kind != DestinationKind.SAVED_MESSAGES && kind != DestinationKind.PRIVATE_CHANNEL ->
+            DestinationSelectionValidation.denied("Unsupported destination kind")
+        !membershipConfirmed ->
+            DestinationSelectionValidation.denied("Destination membership/ownership has not been verified")
+        !canDownloadOriginal ->
+            DestinationSelectionValidation.denied("Destination cannot retrieve original files")
+        availability != DestinationAvailability.AVAILABLE ->
+            DestinationSelectionValidation.denied("Destination is not available")
+        else -> DestinationSelectionValidation.allowed()
+    }
 }

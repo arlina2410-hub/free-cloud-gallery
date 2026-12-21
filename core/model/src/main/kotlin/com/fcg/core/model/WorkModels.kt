@@ -1,11 +1,25 @@
 package com.fcg.core.model
 
+enum class WorkQueueSupport {
+    SUPPORTED,
+    UNSUPPORTED_DEFERRED,
+}
+
 enum class WorkOperation {
     UPLOAD,
     RESTORE,
     VERIFY_REMOTE,
     DELETE_REMOTE,
-    RECONCILE,
+    RECONCILE;
+
+    val queueSupport: WorkQueueSupport
+        get() = when (this) {
+            UPLOAD, RESTORE -> WorkQueueSupport.SUPPORTED
+            VERIFY_REMOTE, DELETE_REMOTE, RECONCILE -> WorkQueueSupport.UNSUPPORTED_DEFERRED
+        }
+
+    val isQueueExecutable: Boolean
+        get() = queueSupport == WorkQueueSupport.SUPPORTED
 }
 
 enum class WorkProvenance {
@@ -128,6 +142,8 @@ object WorkStateMachine {
         WorkState.QUEUED to setOf(
             WorkState.WAITING_CONSTRAINTS,
             WorkState.PREPARING,
+            WorkState.RETRY_WAIT,
+            WorkState.FAILED,
             WorkState.PAUSED,
             WorkState.CANCELLED,
             WorkState.LOCAL_MISSING,
@@ -136,6 +152,8 @@ object WorkStateMachine {
         WorkState.WAITING_CONSTRAINTS to setOf(
             WorkState.QUEUED,
             WorkState.PREPARING,
+            WorkState.RETRY_WAIT,
+            WorkState.FAILED,
             WorkState.PAUSED,
             WorkState.CANCELLED,
             WorkState.LOCAL_MISSING,

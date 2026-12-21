@@ -67,7 +67,9 @@ class AppContainer(context: Context) {
         timeProvider = timeProvider,
     )
 
-    val localContentAccess: LocalContentAccess = AndroidLocalContentAccess(appContext)
+    val localContentAccess: LocalContentAccess = AndroidLocalContentAccess(appContext).also {
+        it.cleanupOrphanedStagingFiles()
+    }
 
     val deviceConditions: DeviceConditions = AndroidDeviceConditions(appContext)
 

@@ -29,12 +29,20 @@ import com.fcg.core.model.Sha256
 import com.fcg.core.model.StableIds
 import com.fcg.core.model.TimeProvider
 import com.fcg.core.model.TransferStagingFile
+import com.fcg.core.telegramapi.ArchivePage
+import com.fcg.core.telegramapi.AuthStatus
+import com.fcg.core.telegramapi.DownloadReceipt
+import com.fcg.core.telegramapi.GatewayResult
+import com.fcg.core.telegramapi.RemoteAvailabilityStatus
+import com.fcg.core.telegramapi.RemoteUploadReceipt
+import com.fcg.core.telegramapi.RemoteUploadRequest
+import com.fcg.core.telegramapi.TelegramGateway
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.security.MessageDigest
+import java.io.OutputStream
 
 class MutableClock(var now: Long = 1_700_000_000_000L) : TimeProvider {
     override fun nowMillis(): Long = now
@@ -132,6 +140,8 @@ class FakeLocalContentAccess : LocalContentAccess {
     var forceWriteConflict: Boolean = false
     var stagingCreated: Int = 0
     var stagingDeleted: Int = 0
+    var stagingCloseCount: Int = 0
+        private set
     var openStreamCount: Int = 0
 
     fun add(item: LocalMediaItem, bytes: ByteArray) {
@@ -162,8 +172,15 @@ class FakeLocalContentAccess : LocalContentAccess {
         dir.mkdirs()
         val file = File.createTempFile("staging-", ".tmp", dir)
         stagingCreated++
+        val baseOutput = FileOutputStream(file)
+        val countedOutput = object : java.io.FilterOutputStream(baseOutput) {
+            override fun close() {
+                stagingCloseCount++
+                super.close()
+            }
+        }
         return TransferStagingFile(
-            outputStream = FileOutputStream(file),
+            outputStream = countedOutput,
             inputStreamFactory = { FileInputStream(file) },
             cleanup = {
                 if (file.exists() && file.delete()) stagingDeleted++
@@ -227,3 +244,99 @@ fun openDatabase(name: String? = null): FcgDatabase {
 }
 
 fun sha256(bytes: ByteArray): String = Sha256.hex(bytes)
+
+
+/**
+ * Test wrapper around a TelegramGateway that can interleave database state changes or scripted
+ * gateway results at precise points in orchestrator/service flows. It never alters production
+ * code paths by itself.
+ */
+class HookedTelegramGateway(
+    private val delegate: TelegramGateway,
+) : TelegramGateway {
+    var beforeAuthStatus: (suspend () -> Unit)? = null
+    var beforeUploadOriginal: (suspend () -> Unit)? = null
+    var afterUploadOriginal: (suspend () -> Unit)? = null
+    var beforeFindByClientToken: (suspend () -> Unit)? = null
+    var beforeDownloadOriginal: (suspend () -> Unit)? = null
+    var afterDownloadOriginal: (suspend () -> Unit)? = null
+    var beforeDeleteRemote: (suspend () -> Unit)? = null
+    var afterDeleteRemote: (suspend () -> Unit)? = null
+    var enumerateAction: (suspend (com.fcg.core.model.DestinationId, String?) -> GatewayResult<ArchivePage>?)? = null
+    var checkAvailabilityAction: (suspend (com.fcg.core.model.RemoteReference) -> GatewayResult<RemoteAvailabilityStatus>?)? = null
+
+    override suspend fun authStatus(): GatewayResult<AuthStatus> {
+        beforeAuthStatus?.invoke()
+        return delegate.authStatus()
+    }
+
+    override suspend fun beginAuthorization(): GatewayResult<AuthStatus> = delegate.beginAuthorization()
+
+    override suspend fun submitPhoneNumber(phoneNumber: String): GatewayResult<AuthStatus> =
+        delegate.submitPhoneNumber(phoneNumber)
+
+    override suspend fun submitVerificationCode(code: String): GatewayResult<AuthStatus> =
+        delegate.submitVerificationCode(code)
+
+    override suspend fun submitPassword(password: String): GatewayResult<AuthStatus> =
+        delegate.submitPassword(password)
+
+    override suspend fun cancelAuthorization(): GatewayResult<AuthStatus> = delegate.cancelAuthorization()
+
+    override suspend fun logout(): GatewayResult<AuthStatus> = delegate.logout()
+
+    override suspend fun listDestinations(): GatewayResult<List<BackupDestination>> = delegate.listDestinations()
+
+    override suspend fun verifyDestination(destinationId: DestinationId): GatewayResult<BackupDestination> =
+        delegate.verifyDestination(destinationId)
+
+    override suspend fun uploadOriginal(
+        request: RemoteUploadRequest,
+        onProgress: (bytesTransferred: Long) -> Unit,
+    ): GatewayResult<RemoteUploadReceipt> {
+        beforeUploadOriginal?.invoke()
+        val result = delegate.uploadOriginal(request, onProgress)
+        afterUploadOriginal?.invoke()
+        return result
+    }
+
+    override suspend fun findByClientToken(
+        destinationId: DestinationId,
+        remotePeerId: String,
+        clientToken: String,
+    ): GatewayResult<RemoteUploadReceipt?> {
+        beforeFindByClientToken?.invoke()
+        return delegate.findByClientToken(destinationId, remotePeerId, clientToken)
+    }
+
+    override suspend fun downloadOriginal(
+        reference: com.fcg.core.model.RemoteReference,
+        sink: OutputStream,
+        onProgress: (bytesTransferred: Long) -> Unit,
+    ): GatewayResult<DownloadReceipt> {
+        beforeDownloadOriginal?.invoke()
+        val result = delegate.downloadOriginal(reference, sink, onProgress)
+        afterDownloadOriginal?.invoke()
+        return result
+    }
+
+    override suspend fun enumerateDestination(
+        destinationId: DestinationId,
+        pageToken: String?,
+    ): GatewayResult<ArchivePage> =
+        enumerateAction?.invoke(destinationId, pageToken)
+            ?: delegate.enumerateDestination(destinationId, pageToken)
+
+    override suspend fun deleteRemote(reference: com.fcg.core.model.RemoteReference): GatewayResult<Unit> {
+        beforeDeleteRemote?.invoke()
+        val result = delegate.deleteRemote(reference)
+        afterDeleteRemote?.invoke()
+        return result
+    }
+
+    override suspend fun checkRemoteAvailability(
+        reference: com.fcg.core.model.RemoteReference,
+    ): GatewayResult<RemoteAvailabilityStatus> =
+        checkAvailabilityAction?.invoke(reference)
+            ?: delegate.checkRemoteAvailability(reference)
+}

@@ -71,6 +71,8 @@ to the runtime classpath. JUnit 4's EPL-1.0 is test-only and not bundled in the 
 - Repository configuration uses `FAIL_ON_PROJECT_REPOS` and only `google()` + `mavenCentral()`;
   dependency verification/locking metadata is not configured yet (follow-up for Phase 3/supply
   chain hardening).
+- CI uses `gradle/actions/setup-gradle@v6.5.0` with `cache-provider: basic` (the MIT-licensed
+  GitHub Actions cache wrapper) and no external build-scan or Dependency Graph submission.
 - No secret, token, API hash, signing keystore, `local.properties`, or personal media is tracked
   or needed by the build; `.gitignore` excludes build output, local configuration, and key/secret
   files.

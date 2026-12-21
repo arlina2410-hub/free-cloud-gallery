@@ -239,6 +239,65 @@ class WorkStateMachineTest {
     }
 
     @Test
+    fun queueSupportClassifiesUploadRestoreAndDeferredOperations() {
+        assertThat(WorkOperation.UPLOAD.queueSupport).isEqualTo(WorkQueueSupport.SUPPORTED)
+        assertThat(WorkOperation.RESTORE.queueSupport).isEqualTo(WorkQueueSupport.SUPPORTED)
+        assertThat(WorkOperation.UPLOAD.isQueueExecutable).isTrue()
+        assertThat(WorkOperation.RESTORE.isQueueExecutable).isTrue()
+        for (operation in listOf(
+            WorkOperation.VERIFY_REMOTE,
+            WorkOperation.DELETE_REMOTE,
+            WorkOperation.RECONCILE,
+        )) {
+            assertThat(operation.queueSupport).isEqualTo(WorkQueueSupport.UNSUPPORTED_DEFERRED)
+            assertThat(operation.isQueueExecutable).isFalse()
+        }
+    }
+
+    @Test
+    fun prePreparingFailuresCanTransitionFromQueuedAndWaitingConstraints() {
+        val queuedPermanent = accept(
+            RetryStateMachine.applyFailure(
+                uploadWork(WorkState.QUEUED),
+                ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                now,
+            ),
+        )!!
+        assertThat(queuedPermanent.state).isEqualTo(WorkState.FAILED)
+        assertThat(queuedPermanent.lastErrorCategory).isEqualTo(ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE)
+        assertThat(queuedPermanent.leaseOwner).isNull()
+
+        val queuedTransient = accept(
+            RetryStateMachine.applyFailure(
+                uploadWork(WorkState.QUEUED),
+                ErrorCategory.TRANSIENT_SERVICE,
+                now,
+            ),
+        )!!
+        assertThat(queuedTransient.state).isEqualTo(WorkState.RETRY_WAIT)
+        assertThat(queuedTransient.nextAttemptAtMillis).isEqualTo(now + 30_000)
+
+        val waitingPermanent = accept(
+            RetryStateMachine.applyFailure(
+                uploadWork(WorkState.WAITING_CONSTRAINTS),
+                ErrorCategory.DESTINATION_UNAVAILABLE,
+                now,
+            ),
+        )!!
+        assertThat(waitingPermanent.state).isEqualTo(WorkState.FAILED)
+
+        val waitingTransient = accept(
+            RetryStateMachine.applyFailure(
+                uploadWork(WorkState.WAITING_CONSTRAINTS),
+                ErrorCategory.TRANSIENT_SERVICE,
+                now,
+            ),
+        )!!
+        assertThat(waitingTransient.state).isEqualTo(WorkState.RETRY_WAIT)
+        assertThat(waitingTransient.leaseOwner).isNull()
+    }
+
+    @Test
     fun leaseExpiryDetection() {
         val item = uploadWork(WorkState.UPLOADING).copy(
             leaseOwner = "worker",

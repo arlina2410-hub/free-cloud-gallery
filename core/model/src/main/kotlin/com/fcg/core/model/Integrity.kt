@@ -16,7 +16,8 @@ object Sha256 {
         val buffer = ByteArray(bufferSize)
         while (true) {
             val read = input.read(buffer)
-            if (read <= 0) break
+            if (read < 0) break
+            if (read == 0) continue
             digest.update(buffer, 0, read)
         }
         return toHex(digest.digest())

@@ -2,6 +2,7 @@ package com.fcg.core.model
 
 import com.google.common.truth.Truth.assertThat
 import java.io.ByteArrayInputStream
+import java.io.InputStream
 import org.junit.Test
 
 class IntegrityAndCopySemanticsTest {
@@ -113,6 +114,34 @@ class IntegrityAndCopySemanticsTest {
         assertThat(Sha256.hex(input)).isEqualTo("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         assertThat(Sha256.hex(ByteArray(0))).isEqualTo("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         assertThat(Sha256.hex("abc".toByteArray())).isEqualTo("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+
+    @Test
+    fun sha256StreamContinuesAfterZeroLengthRead() {
+        val input = object : InputStream() {
+            private val bytes = "abc".toByteArray()
+            private var offset = 0
+            private var zeroReadPending = true
+
+            override fun read(): Int {
+                if (offset >= bytes.size) return -1
+                return bytes[offset++].toInt() and 0xff
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (zeroReadPending) {
+                    zeroReadPending = false
+                    return 0
+                }
+                if (offset >= bytes.size) return -1
+                val count = minOf(len, bytes.size - offset)
+                System.arraycopy(bytes, offset, b, off, count)
+                offset += count
+                return count
+            }
+        }
+        assertThat(Sha256.hex(input))
+            .isEqualTo("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     }
 
     @Test

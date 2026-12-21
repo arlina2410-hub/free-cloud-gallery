@@ -75,4 +75,20 @@ class AppWiringTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test
+    fun appContainerCleansOrphanedRestoreStagingFilesOnCreation() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val stagingDir = File(context.cacheDir, "fcg_restore_staging").apply { mkdirs() }
+        val orphan = File(stagingDir, "fcg-restore-orphan.part").apply { writeText("orphan") }
+        val unrelated = File(stagingDir, "unrelated.txt").apply { writeText("keep") }
+        val container = AppContainer(context)
+        try {
+            assertThat(orphan.exists()).isFalse()
+            assertThat(unrelated.exists()).isTrue()
+        } finally {
+            unrelated.delete()
+            container.database.close()
+        }
+    }
 }

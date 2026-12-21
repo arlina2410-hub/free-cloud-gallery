@@ -48,6 +48,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.nio.file.Files
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -433,6 +434,69 @@ class MediaAndroidTest {
         assertThat(traversal).isInstanceOf(RestoreWriteResult.Failed::class.java)
     }
 
+    @Test
+    fun startupStagingCleanupRemovesOnlyOrphanedOwnedPartFiles() = runTest {
+        val access = AndroidLocalContentAccess(context)
+        val stagingDir = File(context.cacheDir, AndroidLocalContentAccess.STAGING_DIR_NAME).apply { mkdirs() }
+        val stale = File(stagingDir, "fcg-restore-stale.part").apply { writeText("stale") }
+        val unrelated = File(stagingDir, "notes.txt").apply { writeText("keep") }
+        val wrongSuffix = File(stagingDir, "fcg-restore-keep.tmp").apply { writeText("keep") }
+        val wrongPrefix = File(stagingDir, "other.part").apply { writeText("keep") }
+        val directoryWithMatchingName = File(stagingDir, "fcg-restore-dir.part").apply { mkdirs() }
+        val outsideFile = File(context.cacheDir, "keep-outside.txt").apply { writeText("keep outside") }
+        val symlink = File(stagingDir, "fcg-restore-link.part")
+        val symlinkCreated = try {
+            Files.createSymbolicLink(symlink.toPath(), outsideFile.toPath())
+            true
+        } catch (_: Exception) {
+            false
+        }
+        val active = access.createTransferStagingFile()
+        active.outputStream.write("active bytes".toByteArray())
+
+        val deleted = access.cleanupOrphanedStagingFiles()
+
+        assertThat(deleted).isEqualTo(1)
+        assertThat(stale.exists()).isFalse()
+        assertThat(unrelated.exists()).isTrue()
+        assertThat(wrongSuffix.exists()).isTrue()
+        assertThat(wrongPrefix.exists()).isTrue()
+        assertThat(directoryWithMatchingName.isDirectory).isTrue()
+        assertThat(outsideFile.exists()).isTrue()
+        if (symlinkCreated) {
+            assertThat(Files.isSymbolicLink(symlink.toPath())).isTrue()
+        }
+        assertThat(active.openInput().use { it.readBytes() }).isEqualTo("active bytes".toByteArray())
+        assertThat(access.cleanupOrphanedStagingFiles()).isEqualTo(0)
+        active.delete()
+    }
+
+    @Test
+    fun restorePublishFailureDeletesPendingMediaStoreRow() = runTest {
+        val access = AndroidLocalContentAccess(context)
+        registerWriteCaptureForIds(1L..2L)
+        mediaProvider.failNextPublishUpdate = true
+        val bytes = "pending restore bytes".toByteArray()
+        val result = access.writeRestoredFile(
+            RestoreWriteRequest(
+                remoteBackupId = com.fcg.core.model.RemoteBackupId("rb_publish_fail"),
+                targetLocationRef = "mediastore:images:Pictures/FCG",
+                originalDisplayName = "publish.jpg",
+                mimeType = "image/jpeg",
+                expectedSizeBytes = bytes.size.toLong(),
+                expectedSha256 = Sha256.hex(bytes),
+                explicitDuplicateRequested = false,
+                nowMillis = 1_700_000_500_000L,
+                content = ByteArrayInputStream(bytes),
+            ),
+        )
+
+        assertThat(result).isInstanceOf(RestoreWriteResult.Failed::class.java)
+        assertThat((result as RestoreWriteResult.Failed).category).isEqualTo(ErrorCategory.UNKNOWN_REDACTED)
+        assertThat(mediaProvider.deleteCount).isEqualTo(1)
+        assertThat(mediaProvider.rowValue(1L, MediaStore.MediaColumns._ID)).isNull()
+    }
+
     private fun registerWriteCaptureForIds(ids: LongRange) {
         for (id in ids) {
             val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
@@ -463,6 +527,7 @@ class MediaAndroidTest {
             private set
         var deleteCount = 0
             private set
+        var failNextPublishUpdate: Boolean = false
         var throwSecurityForCollection: String? = null
         private val backingDir: File = File(context.cacheDir, "fake-media-provider").apply { mkdirs() }
 
@@ -567,6 +632,11 @@ class MediaAndroidTest {
         ): Int {
             val id = uri.lastPathSegment?.toLongOrNull() ?: return 0
             val row = rows[id] ?: return 0
+            val publishing = (values?.get(MediaStore.MediaColumns.IS_PENDING) as? Number)?.toInt() == 0
+            if (publishing && failNextPublishUpdate) {
+                failNextPublishUpdate = false
+                return 0
+            }
             values?.keySet()?.forEach { key -> row.values[key] = values.get(key) }
             return 1
         }

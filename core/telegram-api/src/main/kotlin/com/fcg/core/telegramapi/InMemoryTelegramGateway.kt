@@ -8,6 +8,7 @@ import com.fcg.core.model.RemoteFileMetadata
 import com.fcg.core.model.RemoteReference
 import com.fcg.core.model.Sha256
 import com.fcg.core.model.TimeProvider
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 
@@ -41,6 +42,7 @@ class InMemoryTelegramGateway(
     var loseNextUploadResponse: Boolean = false
     var tamperNextUploadReceiptSha: Boolean = false
     var corruptNextDownloadBytes: Boolean = false
+    var injectZeroLengthReadOnNextDownload: Boolean = false
     var reportSizeMetadata: Boolean = true
     var reportSha256Metadata: Boolean = true
     var failEnumerateOnCallNumber: Int? = null
@@ -240,7 +242,8 @@ class InMemoryTelegramGateway(
                 var total = 0L
                 while (true) {
                     val read = input.read(buffer)
-                    if (read <= 0) break
+                    if (read < 0) break
+                    if (read == 0) continue
                     output.write(buffer, 0, read)
                     total += read
                     if (total > request.sizeBytes || total > maxUpload) {
@@ -348,12 +351,29 @@ class InMemoryTelegramGateway(
         } else {
             storedItem.bytes
         }
-        source.inputStream().use { input ->
+        val input = if (injectZeroLengthReadOnNextDownload) {
+            injectZeroLengthReadOnNextDownload = false
+            object : ByteArrayInputStream(source) {
+                private var zeroReadPending = true
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (zeroReadPending) {
+                        zeroReadPending = false
+                        return 0
+                    }
+                    return super.read(b, off, len)
+                }
+            }
+        } else {
+            source.inputStream()
+        }
+        input.use { stream ->
             val buffer = ByteArray(16 * 1024)
             var total = 0L
             while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
+                val read = stream.read(buffer)
+                if (read < 0) break
+                if (read == 0) continue
                 sink.write(buffer, 0, read)
                 total += read
                 onProgress(total)

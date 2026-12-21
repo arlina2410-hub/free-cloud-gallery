@@ -48,6 +48,7 @@ import com.fcg.core.model.WorkItem
 import com.fcg.core.model.WorkItemId
 import com.fcg.core.model.WorkOperation
 import com.fcg.core.model.WorkProvenance
+import com.fcg.core.model.WorkQueueSupport
 import com.fcg.core.model.WorkState
 import com.fcg.core.model.WorkStateMachine
 import com.fcg.core.telegramapi.GatewayResult
@@ -643,6 +644,16 @@ class BackupQueueRepository(
             }
         }
     }
+
+    /**
+     * Explicit queue support classification. Only [WorkOperation.UPLOAD] and
+     * [WorkOperation.RESTORE] have queue-enqueue APIs and pump handlers. Remote verification,
+     * remote deletion and reconciliation are deferred to future dedicated work and are reported as
+     * [WorkQueueSupport.UNSUPPORTED_DEFERRED] rather than silently accepted as queue work. If an
+     * unsupported row is persisted directly, the pump marks it FAILED with
+     * [ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE] instead of leaving a stuck lease.
+     */
+    fun operationSupport(operation: WorkOperation): WorkQueueSupport = operation.queueSupport
 
     suspend fun getById(id: WorkItemId): WorkItem? = workDao.getById(id.value)?.toModel()
 

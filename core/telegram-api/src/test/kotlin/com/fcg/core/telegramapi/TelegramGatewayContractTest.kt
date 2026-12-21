@@ -309,4 +309,34 @@ class TelegramGatewayContractTest {
         assertThat(fake.verifyDestination(DestinationId("missing")).errorOrNull()?.category)
             .isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
     }
+
+    @Test
+    fun zeroLengthReadsDuringUploadAndDownloadPreserveExactBytes() = runTest {
+        val fake = gateway()
+        val original = ByteArray(1024) { index -> ((index * 13) % 256).toByte() }
+        var zeroReadServed = false
+        val request = uploadRequest(original).copy(
+            content = ContentStreamProvider {
+                object : ByteArrayInputStream(original) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (!zeroReadServed) {
+                            zeroReadServed = true
+                            return 0
+                        }
+                        return super.read(b, off, len)
+                    }
+                }
+            },
+        )
+        val receipt = fake.uploadOriginal(request).getOrNull()
+        assertThat(receipt).isNotNull()
+        assertThat(fake.storedBytesFor(receipt!!.reference)!!.toList()).isEqualTo(original.toList())
+
+        fake.injectZeroLengthReadOnNextDownload = true
+        val sink = ByteArrayOutputStream()
+        val download = fake.downloadOriginal(receipt.reference, sink).getOrNull()
+        assertThat(download).isNotNull()
+        assertThat(download!!.bytesWritten).isEqualTo(original.size.toLong())
+        assertThat(sink.toByteArray().toList()).isEqualTo(original.toList())
+    }
 }

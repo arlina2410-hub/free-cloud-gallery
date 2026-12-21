@@ -87,7 +87,25 @@ class ArchiveReconstructionService(
 
     private suspend fun runScan(start: ArchiveScanRecord): ScanOutcome {
         var pageToken: String? = start.nextPageToken
+        val requestedPageTokens = HashSet<String>()
         while (true) {
+            if (pageToken != null && !requestedPageTokens.add(pageToken)) {
+                val now = timeProvider.nowMillis()
+                val current = scanDao.getById(start.id.value)?.toModel() ?: start
+                val error = GatewayError(
+                    category = ErrorCategory.UNKNOWN_REDACTED,
+                    safeDetail = "Archive scan returned a repeated page token",
+                )
+                val failed = current.copy(
+                    state = ArchiveScanState.FAILED,
+                    nextPageToken = pageToken,
+                    lastErrorCategory = error.category,
+                    redactedDetail = Redactor.redact(error.safeDetail ?: error.category.userMessage),
+                    updatedAtMillis = now,
+                )
+                scanRepository.save(failed)
+                return ScanOutcome(failed, error)
+            }
             val pageResult = gateway.enumerateDestination(start.destinationId, pageToken)
             if (pageResult is GatewayResult.Failure) {
                 val now = timeProvider.nowMillis()
@@ -177,17 +195,21 @@ class ArchiveReconstructionService(
             return ReconciliationOutcome(checked = 0, markedUnavailable = 0, markedAvailableAgain = 0)
         }
         val statuses = LinkedHashMap<RemoteBackupId, RemoteAvailabilityStatus>()
+        var checked = 0
         for (record in records) {
             when (val result = gateway.checkRemoteAvailability(record.remoteReference)) {
                 is GatewayResult.Failure -> {
                     return ReconciliationOutcome(
-                        checked = 0,
+                        checked = checked,
                         markedUnavailable = 0,
                         markedAvailableAgain = 0,
                         error = result.error,
                     )
                 }
-                is GatewayResult.Success -> statuses[record.id] = result.value
+                is GatewayResult.Success -> {
+                    statuses[record.id] = result.value
+                    checked++
+                }
             }
         }
         val now = timeProvider.nowMillis()
@@ -220,7 +242,7 @@ class ArchiveReconstructionService(
             }
         }
         return ReconciliationOutcome(
-            checked = records.size,
+            checked = checked,
             markedUnavailable = unavailable,
             markedAvailableAgain = availableAgain,
         )
@@ -254,13 +276,21 @@ class RemoteDeleteService(
                 category = result.error.category,
                 detail = Redactor.redact(result.error.safeDetail ?: result.error.category.userMessage),
             )
-            is GatewayResult.Success -> {
-                val now = timeProvider.nowMillis()
-                val updated = existing.markDeletedRemote(now)
-                database.withTransaction {
-                    dao.update(updated.toEntity())
+            is GatewayResult.Success -> database.withTransaction {
+                val currentEntity = dao.getById(backupId.value)
+                if (currentEntity == null) {
+                    DeleteResult.NotFound
+                } else {
+                    val current = currentEntity.toModel()
+                    if (current.status == RemoteBackupStatus.DELETED_REMOTE) {
+                        DeleteResult.AlreadyDeleted(current)
+                    } else {
+                        val now = timeProvider.nowMillis()
+                        val updated = current.markDeletedRemote(now)
+                        dao.update(updated.toEntity())
+                        DeleteResult.Deleted(updated)
+                    }
                 }
-                DeleteResult.Deleted(updated)
             }
         }
     }

@@ -1,6 +1,8 @@
 package com.fcg.core.data
 
+import com.fcg.core.database.ArchiveScanState
 import com.fcg.core.database.FcgDatabase
+import com.fcg.core.database.toEntity
 import com.fcg.core.database.toModel
 import com.fcg.core.model.ArchiveMarkerCodec
 import com.fcg.core.model.BackupRule
@@ -15,7 +17,14 @@ import com.fcg.core.model.MediaPermissionState
 import com.fcg.core.model.NetworkPolicy
 import com.fcg.core.model.NetworkState
 import com.fcg.core.model.RemoteBackupStatus
+import com.fcg.core.model.TimeProvider
+import com.fcg.core.model.WorkItem
+import com.fcg.core.model.WorkItemId
+import com.fcg.core.model.WorkOperation
+import com.fcg.core.model.WorkProvenance
+import com.fcg.core.model.WorkQueueSupport
 import com.fcg.core.model.WorkState
+import com.fcg.core.telegramapi.ArchivePage
 import com.fcg.core.telegramapi.AuthFlowState
 import com.fcg.core.telegramapi.GatewayError
 import com.fcg.core.telegramapi.GatewayResult
@@ -380,6 +389,7 @@ class CoreDataIntegrationTest {
         assertThat(f.gateway.downloadCallCount).isEqualTo(1)
         assertThat(f.content.stagingCreated).isEqualTo(1)
         assertThat(f.content.stagingDeleted).isEqualTo(1)
+        assertThat(f.content.stagingCloseCount).isEqualTo(1)
         assertThat(f.localRepo.relationFor(restoredLocal)).isEqualTo(LocalBackupRelation.BACKED_UP)
 
         val duplicateQueue = f.coordinator.queueRestore(
@@ -758,5 +768,406 @@ class CoreDataIntegrationTest {
         f.orchestrator.pump()
         assertThat(f.gateway.uploadCallCount).isEqualTo(0)
         assertThat(f.remoteRepo.getAll()).isEmpty()
+    }
+
+    @Test
+    fun unsupportedQueuedOperationsFailHonestlyWithoutStuckLease() = runTest {
+        val f = Fixture(registerDestination = false)
+        assertThat(f.queueRepo.operationSupport(WorkOperation.UPLOAD)).isEqualTo(WorkQueueSupport.SUPPORTED)
+        assertThat(f.queueRepo.operationSupport(WorkOperation.RESTORE)).isEqualTo(WorkQueueSupport.SUPPORTED)
+        for (operation in listOf(
+            WorkOperation.VERIFY_REMOTE,
+            WorkOperation.DELETE_REMOTE,
+            WorkOperation.RECONCILE,
+        )) {
+            assertThat(f.queueRepo.operationSupport(operation)).isEqualTo(WorkQueueSupport.UNSUPPORTED_DEFERRED)
+        }
+        val work = WorkItem(
+            id = WorkItemId("work-deferred-verify"),
+            operation = WorkOperation.VERIFY_REMOTE,
+            provenance = WorkProvenance.VERIFY,
+            state = WorkState.QUEUED,
+            idempotencyKey = "deferred-verify-key",
+            createdAtMillis = f.clock.now,
+            updatedAtMillis = f.clock.now,
+        )
+        f.db.workDao().insertIgnore(work.toEntity())
+        f.orchestrator.pump()
+
+        val failed = f.queueRepo.getById(work.id)!!
+        assertThat(failed.state).isEqualTo(WorkState.FAILED)
+        assertThat(failed.lastErrorCategory).isEqualTo(ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE)
+        assertThat(failed.leaseOwner).isNull()
+        assertThat(failed.leaseExpiresAtMillis).isNull()
+        assertThat(failed.redactedErrorDetail).contains("VERIFY_REMOTE")
+    }
+
+    @Test
+    fun expiredLeaseCannotRecordFailureOrOverwriteForeignOwner() = runTest {
+        val f = Fixture()
+        val bytes = "lease failure guard".toByteArray()
+        val local = testLocalItem(id = "local-lease-fail", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val enqueued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+
+        val hooked = HookedTelegramGateway(f.gateway)
+        hooked.beforeFindByClientToken = {
+            val dao = f.db.workDao()
+            val current = dao.getById(enqueued.work.id.value)!!
+            dao.update(current.copy(leaseExpiresAtMillis = f.clock.now))
+        }
+        f.gateway.failNextUpload(GatewayError(ErrorCategory.TRANSIENT_SERVICE, safeDetail = "simulated outage"))
+        val orchestrator = BackupOrchestrator(f.db, hooked, f.content, f.conditions, f.clock, f.queueRepo)
+        orchestrator.pump()
+
+        val stored = f.queueRepo.getById(enqueued.work.id)!!
+        assertThat(stored.state).isEqualTo(WorkState.UPLOADING)
+        assertThat(stored.lastErrorCategory).isNull()
+        assertThat(stored.leaseOwner).isNotNull()
+        assertThat(stored.leaseExpiresAtMillis).isEqualTo(f.clock.now)
+        assertThat(f.remoteRepo.getAll()).isEmpty()
+
+        assertThat(f.queueRepo.recoverExpiredLeases(f.clock.now)).isEqualTo(1)
+        assertThat(f.queueRepo.getById(enqueued.work.id)!!.state).isEqualTo(WorkState.QUEUED)
+    }
+
+    @Test
+    fun foreignLeaseCannotAdvanceUploadToVerifyingOrConfirmation() = runTest {
+        val f = Fixture()
+        val bytes = "foreign lease guard".toByteArray()
+        val local = testLocalItem(id = "local-lease-foreign", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val enqueued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+
+        val hooked = HookedTelegramGateway(f.gateway)
+        hooked.beforeFindByClientToken = {
+            val dao = f.db.workDao()
+            val current = dao.getById(enqueued.work.id.value)!!
+            dao.update(current.copy(leaseOwner = "foreign-worker"))
+        }
+        val orchestrator = BackupOrchestrator(f.db, hooked, f.content, f.conditions, f.clock, f.queueRepo)
+        orchestrator.pump()
+
+        val stored = f.queueRepo.getById(enqueued.work.id)!!
+        assertThat(stored.state).isEqualTo(WorkState.UPLOADING)
+        assertThat(stored.leaseOwner).isEqualTo("foreign-worker")
+        assertThat(f.remoteRepo.getAll()).isEmpty()
+        assertThat(f.gateway.storedUploadCount).isEqualTo(1)
+    }
+
+    @Test
+    fun expiredLeaseAtUploadConfirmationPreventsRemoteReferencePersistence() = runTest {
+        val f = Fixture()
+        val bytes = "confirmation lease guard".toByteArray()
+        val local = testLocalItem(id = "local-lease-confirm", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val enqueued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+
+        // pump(1), now(2), claimNow(3), PREPARING(4), UPLOADING(5), VERIFYING(6),
+        // integrity timestamp(7), confirmation timestamp(8). Lease duration is 10 minutes.
+        val expiringClock = object : TimeProvider {
+            private var calls = 0
+            override fun nowMillis(): Long {
+                calls++
+                return if (calls >= 8) f.clock.now + 20 * 60 * 1000L else f.clock.now
+            }
+        }
+        val orchestrator = BackupOrchestrator(f.db, f.gateway, f.content, f.conditions, expiringClock, f.queueRepo)
+        orchestrator.pump()
+
+        val stored = f.queueRepo.getById(enqueued.work.id)!!
+        assertThat(stored.state).isEqualTo(WorkState.VERIFYING)
+        assertThat(f.remoteRepo.getAll()).isEmpty()
+        assertThat(f.gateway.storedUploadCount).isEqualTo(1)
+    }
+
+    @Test
+    fun foreignLeaseDuringRestorePreventsVerificationAndPublish() = runTest {
+        val f = Fixture()
+        val bytes = "restore lease guard".toByteArray()
+        val local = testLocalItem(id = "local-restore-lease", name = "lease.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+        f.localRepo.removeLocalCatalogueEntry(local.id)
+        val enqueued = f.coordinator.queueRestore(
+            remoteBackupId = backup.id,
+            targetLocationRef = "mediastore:images:Download/FCG",
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as RestoreEnqueueResult.Enqueued
+
+        val hooked = HookedTelegramGateway(f.gateway)
+        hooked.afterDownloadOriginal = {
+            val dao = f.db.workDao()
+            val current = dao.getById(enqueued.work.id.value)!!
+            dao.update(current.copy(leaseOwner = "foreign-worker"))
+        }
+        val orchestrator = BackupOrchestrator(f.db, hooked, f.content, f.conditions, f.clock, f.queueRepo)
+        orchestrator.pump()
+
+        val stored = f.queueRepo.getById(enqueued.work.id)!!
+        assertThat(stored.state).isEqualTo(WorkState.DOWNLOADING)
+        assertThat(stored.leaseOwner).isEqualTo("foreign-worker")
+        assertThat(f.content.restoredFiles).isEmpty()
+        assertThat(f.restoreHistory.hasCompletedRestore(backup.id, "mediastore:images:Download/FCG")).isFalse()
+        assertThat(f.content.stagingCreated).isEqualTo(1)
+        assertThat(f.content.stagingDeleted).isEqualTo(1)
+        assertThat(f.remoteRepo.getById(backup.id)!!.status).isEqualTo(RemoteBackupStatus.CONFIRMED)
+    }
+
+    @Test
+    fun expiredLeaseAtRestoreCompletionPreventsCompletedState() = runTest {
+        val f = Fixture()
+        val bytes = "restore completion lease guard".toByteArray()
+        val local = testLocalItem(id = "local-restore-complete", name = "complete.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+        f.localRepo.removeLocalCatalogueEntry(local.id)
+        val enqueued = f.coordinator.queueRestore(
+            remoteBackupId = backup.id,
+            targetLocationRef = "mediastore:images:Download/FCG",
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as RestoreEnqueueResult.Enqueued
+
+        // pump(1), now(2), claimNow(3), PREPARING(4), DOWNLOADING(5), VERIFYING(6),
+        // writeNow(7), completeNow(8). Lease duration is 10 minutes.
+        val expiringClock = object : TimeProvider {
+            private var calls = 0
+            override fun nowMillis(): Long {
+                calls++
+                return if (calls >= 8) f.clock.now + 20 * 60 * 1000L else f.clock.now
+            }
+        }
+        val orchestrator = BackupOrchestrator(f.db, f.gateway, f.content, f.conditions, expiringClock, f.queueRepo)
+        orchestrator.pump()
+
+        val stored = f.queueRepo.getById(enqueued.work.id)!!
+        assertThat(stored.state).isEqualTo(WorkState.VERIFYING)
+        assertThat(f.restoreHistory.hasCompletedRestore(backup.id, "mediastore:images:Download/FCG")).isFalse()
+        assertThat(f.remoteRepo.getById(backup.id)!!.localMediaId).isNull()
+        assertThat(f.content.stagingCreated).isEqualTo(1)
+        assertThat(f.content.stagingDeleted).isEqualTo(1)
+    }
+
+    @Test
+    fun archiveScanPersistsFailureOnRepeatedPageToken() = runTest {
+        val f = Fixture(registerDestination = false)
+        val hooked = HookedTelegramGateway(f.gateway)
+        var enumerateCalls = 0
+        hooked.enumerateAction = { _, pageToken ->
+            enumerateCalls++
+            when (pageToken) {
+                null -> GatewayResult.Success(ArchivePage(items = emptyList(), nextPageToken = "loop-token"))
+                "loop-token" -> GatewayResult.Success(ArchivePage(items = emptyList(), nextPageToken = "loop-token"))
+                else -> error("Unexpected page token: $pageToken")
+            }
+        }
+        val service = ArchiveReconstructionService(f.db, hooked, f.clock)
+        val outcome = service.scanDestination(f.destination.id)
+
+        assertThat(outcome.error?.category).isEqualTo(ErrorCategory.UNKNOWN_REDACTED)
+        assertThat(outcome.error?.safeDetail).contains("repeated page token")
+        assertThat(outcome.scan.state).isEqualTo(ArchiveScanState.FAILED)
+        assertThat(outcome.scan.nextPageToken).isEqualTo("loop-token")
+        assertThat(outcome.scan.pagesScanned).isEqualTo(2)
+        assertThat(enumerateCalls).isEqualTo(2)
+        val persisted = f.archiveRepo.getById(outcome.scan.id)!!
+        assertThat(persisted.state).isEqualTo(ArchiveScanState.FAILED)
+        assertThat(persisted.lastErrorCategory).isEqualTo(ErrorCategory.UNKNOWN_REDACTED)
+        assertThat(persisted.redactedDetail).contains("repeated page token")
+    }
+
+    @Test
+    fun reconciliationReportsActuallyCheckedCountWhenGatewayFailsMidway() = runTest {
+        val f = Fixture()
+        val entries = (1..2).map { index ->
+            val bytes = "reconcile partial $index".toByteArray()
+            testLocalItem(id = "local-rec-$index", name = "rec-$index.jpg", size = bytes.size.toLong(), now = f.clock.now) to bytes
+        }
+        f.seedLocal(*entries.toTypedArray())
+        f.setupDestination()
+        entries.forEach { (item, bytes) -> f.uploadConfirmed(item, bytes) }
+        assertThat(f.remoteRepo.getConfirmed()).hasSize(2)
+
+        val hooked = HookedTelegramGateway(f.gateway)
+        var checks = 0
+        hooked.checkAvailabilityAction = { reference ->
+            checks++
+            if (checks == 2) {
+                GatewayResult.Failure(GatewayError(ErrorCategory.NETWORK_UNAVAILABLE, safeDetail = "simulated failure"))
+            } else {
+                f.gateway.checkRemoteAvailability(reference)
+            }
+        }
+        val service = ArchiveReconstructionService(f.db, hooked, f.clock)
+        val outcome = service.reconcileRemoteAvailability(f.destination.id)
+
+        assertThat(outcome.checked).isEqualTo(1)
+        assertThat(outcome.markedUnavailable).isEqualTo(0)
+        assertThat(outcome.markedAvailableAgain).isEqualTo(0)
+        assertThat(outcome.error?.category).isEqualTo(ErrorCategory.NETWORK_UNAVAILABLE)
+        assertThat(f.remoteRepo.getAll().map { it.status })
+            .containsExactly(RemoteBackupStatus.CONFIRMED, RemoteBackupStatus.CONFIRMED)
+    }
+
+    @Test
+    fun concurrentRemoteDeleteRereadsStatusInsideTransaction() = runTest {
+        val f = Fixture()
+        val bytes = "concurrent delete".toByteArray()
+        val local = testLocalItem(id = "local-delete-race", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+
+        val hooked = HookedTelegramGateway(f.gateway)
+        hooked.beforeDeleteRemote = {
+            f.db.remoteBackupDao().setStatus(
+                backup.id.value,
+                RemoteBackupStatus.DELETED_REMOTE,
+                f.clock.now,
+            )
+        }
+        val service = RemoteDeleteService(f.db, hooked, f.clock)
+        val result = service.deleteRemoteExplicitly(backup.id)
+
+        assertThat(result).isInstanceOf(RemoteDeleteService.DeleteResult.AlreadyDeleted::class.java)
+        assertThat((result as RemoteDeleteService.DeleteResult.AlreadyDeleted).record.status)
+            .isEqualTo(RemoteBackupStatus.DELETED_REMOTE)
+        assertThat(f.gateway.deleteCallCount).isEqualTo(1)
+        assertThat(f.remoteRepo.getById(backup.id)!!.status).isEqualTo(RemoteBackupStatus.DELETED_REMOTE)
+        assertThat(f.localRepo.getById(local.id)).isNotNull()
+    }
+
+    @Test
+    fun restoreCompletesWithZeroLengthGatewayRead() = runTest {
+        val f = Fixture()
+        val bytes = "zero read restore payload".toByteArray()
+        val local = testLocalItem(id = "local-zero-read", name = "zero.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+        f.localRepo.removeLocalCatalogueEntry(local.id)
+        f.gateway.injectZeroLengthReadOnNextDownload = true
+        val enqueued = f.coordinator.queueRestore(
+            remoteBackupId = backup.id,
+            targetLocationRef = "mediastore:images:Download/FCG",
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as RestoreEnqueueResult.Enqueued
+
+        f.orchestrator.pump()
+
+        assertThat(f.queueRepo.getById(enqueued.work.id)!!.state).isEqualTo(WorkState.COMPLETED)
+        assertThat(f.content.restoredFiles.values.single()).isEqualTo(bytes)
+        assertThat(f.content.stagingDeleted).isEqualTo(1)
+        assertThat(f.restoreHistory.hasCompletedRestore(backup.id, "mediastore:images:Download/FCG")).isTrue()
+    }
+
+    @Test
+    fun restoreSucceedsOnDownloadOnlyDestinationWithoutUploadCapability() = runTest {
+        val f = Fixture()
+        val bytes = "download only restore payload".toByteArray()
+        val local = testLocalItem(id = "local-download-only", name = "download-only.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+        f.localRepo.removeLocalCatalogueEntry(local.id)
+
+        val downloadOnly = f.destination.copy(
+            canPost = false,
+            capabilities = f.destination.capabilities.copy(
+                canUploadOriginal = false,
+                canDownloadOriginal = true,
+            ),
+        )
+        f.gateway.registerDestination(downloadOnly)
+        assertThat(f.destinationRepo.refreshFromGateway()).isInstanceOf(GatewayResult.Success::class.java)
+        val refreshed = f.destinationRepo.getById(f.destination.id)!!
+        assertThat(refreshed.canPost).isFalse()
+        assertThat(refreshed.capabilities.canUploadOriginal).isFalse()
+        assertThat(refreshed.capabilities.canDownloadOriginal).isTrue()
+        assertThat(refreshed.canAcceptNewWork).isFalse()
+
+        val enqueued = f.coordinator.queueRestore(
+            remoteBackupId = backup.id,
+            targetLocationRef = "mediastore:images:Download/FCG",
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as RestoreEnqueueResult.Enqueued
+        f.orchestrator.pump()
+
+        assertThat(f.queueRepo.getById(enqueued.work.id)!!.state).isEqualTo(WorkState.COMPLETED)
+        assertThat(f.content.restoredFiles.values.single()).isEqualTo(bytes)
+        assertThat(f.remoteRepo.getById(backup.id)!!.localMediaId).isNotNull()
+    }
+
+    @Test
+    fun orchestratorsUseUniqueLeaseOwnerIds() {
+        val f = Fixture(registerDestination = false)
+        val first = BackupOrchestrator(f.db, f.gateway, f.content, f.conditions, f.clock, f.queueRepo)
+        val second = BackupOrchestrator(f.db, f.gateway, f.content, f.conditions, f.clock, f.queueRepo)
+        assertThat(first.workerId).startsWith("fcg-worker-")
+        assertThat(second.workerId).startsWith("fcg-worker-")
+        assertThat(first.workerId).isNotEqualTo(second.workerId)
+    }
+
+    @Test
+    fun expiredLeaseCannotReleaseWaitingConstraintsOrMutateErrorState() = runTest {
+        val f = Fixture()
+        val bytes = "waiting lease guard".toByteArray()
+        val local = testLocalItem(id = "local-lease-wait", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        f.conditions.networkState = NetworkState.METERED
+        val enqueued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+
+        f.orchestrator.pump()
+        val waiting = f.queueRepo.getById(enqueued.work.id)!!
+        assertThat(waiting.state).isEqualTo(WorkState.WAITING_CONSTRAINTS)
+        assertThat(waiting.lastErrorCategory).isEqualTo(ErrorCategory.NETWORK_POLICY_BLOCKED)
+        assertThat(waiting.leaseOwner).isNull()
+
+        // pump(1), now(2), claimNow(3), releaseWaitingOwned(4). Lease duration is 10 minutes.
+        val expiringClock = object : TimeProvider {
+            private var calls = 0
+            override fun nowMillis(): Long {
+                calls++
+                return if (calls >= 4) f.clock.now + 20 * 60 * 1000L else f.clock.now
+            }
+        }
+        val orchestrator = BackupOrchestrator(f.db, f.gateway, f.content, f.conditions, expiringClock, f.queueRepo)
+        orchestrator.pump()
+
+        val stored = f.queueRepo.getById(enqueued.work.id)!!
+        assertThat(stored.state).isEqualTo(WorkState.WAITING_CONSTRAINTS)
+        assertThat(stored.lastErrorCategory).isEqualTo(ErrorCategory.NETWORK_POLICY_BLOCKED)
+        assertThat(stored.leaseOwner).isNotNull()
+        assertThat(stored.leaseExpiresAtMillis).isEqualTo(f.clock.now + 10 * 60 * 1000L)
     }
 }

@@ -43,6 +43,7 @@ import com.fcg.core.telegramapi.TelegramGateway
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 class LeaseLostException : IllegalStateException("Worker no longer owns the work lease")
 
@@ -66,7 +67,7 @@ class BackupOrchestrator(
     private val deviceConditions: DeviceConditions,
     private val timeProvider: TimeProvider,
     private val queueRepository: BackupQueueRepository,
-    private val workerId: String = "fcg-worker",
+    internal val workerId: String = "fcg-worker-${UUID.randomUUID()}",
     private val retryPolicyConfig: RetryPolicyConfig = RetryPolicyConfig(),
     private val leaseDurationMillis: Long = 10 * 60 * 1000L,
     private val logger: SafeLogger? = null,
@@ -108,7 +109,11 @@ class BackupOrchestrator(
                     WorkOperation.RESTORE -> processRestore(leased)
                     else -> {
                         // Unsupported queue operations fail honestly instead of pretending to run.
-                        val updated = failOwned(leased, ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE, detail = "Unsupported work operation")
+                        val updated = failOwned(
+                            item = leased,
+                            category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                            detail = "Unsupported work operation ${leased.operation.name}",
+                        )
                         updated != null
                     }
                 }
@@ -349,7 +354,9 @@ class BackupOrchestrator(
         )
         database.withTransaction {
             val current = workDao.getById(item.id.value)?.toModel() ?: throw LeaseLostException()
-            if (current.leaseOwner != workerId || current.state != WorkState.VERIFYING) throw LeaseLostException()
+            if (!isLeaseOwnedByWorker(current, confirmNow) || current.state != WorkState.VERIFYING) {
+                throw LeaseLostException()
+            }
             val existingByReference = backupDao.getByRemoteIdentity(
                 destinationId.value,
                 reference.remotePeerId,
@@ -430,10 +437,12 @@ class BackupOrchestrator(
             failOwned(item, ErrorCategory.STORAGE_LOW, detail = "Could not create staging file")
             return true
         }
+        var stagingStreamClosed = false
         try {
             val download = gateway.downloadOriginal(remote.remoteReference, staging.outputStream)
             try {
                 staging.outputStream.close()
+                stagingStreamClosed = true
             } catch (_: Exception) {
                 // Verified below from the staged file on disk; a close failure prevents publish.
                 failOwned(item, ErrorCategory.STORAGE_LOW, detail = "Could not finalize staged download")
@@ -507,9 +516,12 @@ class BackupOrchestrator(
                         hashState = HashState.COMPUTED,
                         lastIndexedAtMillis = writeNow,
                     )
+                    val completeNow = timeProvider.nowMillis()
                     database.withTransaction {
                         val current = workDao.getById(item.id.value)?.toModel() ?: throw LeaseLostException()
-                        if (current.leaseOwner != workerId || current.state != WorkState.VERIFYING) throw LeaseLostException()
+                        if (!isLeaseOwnedByWorker(current, completeNow) || current.state != WorkState.VERIFYING) {
+                            throw LeaseLostException()
+                        }
                         val existingLocal = localDao.getById(restoredLocal.id.value)
                         if (existingLocal == null) {
                             localDao.insert(restoredLocal.toEntity())
@@ -532,7 +544,7 @@ class BackupOrchestrator(
                         val transition = WorkStateMachine.transition(
                             item = current,
                             target = WorkState.COMPLETED,
-                            nowMillis = writeNow,
+                            nowMillis = completeNow,
                             completion = CompletionEvidence(localRestorePersisted = true),
                         )
                         when (transition) {
@@ -544,14 +556,19 @@ class BackupOrchestrator(
             }
             return true
         } finally {
-            try {
-                staging.outputStream.close()
-            } catch (_: Exception) {
-                // Closing an already-closed staging stream is harmless.
+            if (!stagingStreamClosed) {
+                try {
+                    staging.outputStream.close()
+                } catch (_: Exception) {
+                    // Best-effort close before deleting the unpublished staging file.
+                }
             }
             staging.delete()
         }
     }
+
+    private fun isLeaseOwnedByWorker(item: WorkItem, nowMillis: Long): Boolean =
+        item.leaseOwner == workerId && item.hasActiveLease(nowMillis)
 
     private suspend fun transitionOwned(
         item: WorkItem,
@@ -561,12 +578,15 @@ class BackupOrchestrator(
         completion: CompletionEvidence? = null,
         mutate: (WorkItem) -> WorkItem = { it },
     ): WorkItem = database.withTransaction {
+        val now = timeProvider.nowMillis()
         val current = workDao.getById(item.id.value)?.toModel() ?: throw LeaseLostException()
-        if (current.leaseOwner != workerId || current.state != item.state) throw LeaseLostException()
+        if (!isLeaseOwnedByWorker(current, now) || current.state != item.state) {
+            throw LeaseLostException()
+        }
         val result = WorkStateMachine.transition(
             item = current,
             target = target,
-            nowMillis = timeProvider.nowMillis(),
+            nowMillis = now,
             errorCategory = errorCategory,
             redactedDetail = detail?.let { Redactor.redact(it) },
             completion = completion,
@@ -583,14 +603,17 @@ class BackupOrchestrator(
 
     private suspend fun releaseWaitingOwned(item: WorkItem, category: ErrorCategory, detail: String) {
         database.withTransaction {
+            val now = timeProvider.nowMillis()
             val current = workDao.getById(item.id.value)?.toModel() ?: throw LeaseLostException()
-            if (current.leaseOwner != workerId || current.state != item.state) throw LeaseLostException()
+            if (!isLeaseOwnedByWorker(current, now) || current.state != item.state) {
+                throw LeaseLostException()
+            }
             val updated = current.copy(
                 leaseOwner = null,
                 leaseExpiresAtMillis = null,
                 lastErrorCategory = category,
                 redactedErrorDetail = Redactor.redact(detail),
-                updatedAtMillis = timeProvider.nowMillis(),
+                updatedAtMillis = now,
             )
             workDao.update(updated.toEntity())
         }
@@ -603,12 +626,13 @@ class BackupOrchestrator(
         detail: String? = null,
     ): WorkItem? {
         return database.withTransaction {
+            val now = timeProvider.nowMillis()
             val current = workDao.getById(item.id.value)?.toModel() ?: return@withTransaction null
-            if (current.leaseOwner != workerId) return@withTransaction null
+            if (!isLeaseOwnedByWorker(current, now)) return@withTransaction null
             val result = RetryStateMachine.applyFailure(
                 item = current,
                 category = category,
-                nowMillis = timeProvider.nowMillis(),
+                nowMillis = now,
                 config = retryPolicyConfig,
                 serviceRetryAfterSeconds = retryAfterSeconds,
                 redactedDetail = detail?.let { Redactor.redact(it) },

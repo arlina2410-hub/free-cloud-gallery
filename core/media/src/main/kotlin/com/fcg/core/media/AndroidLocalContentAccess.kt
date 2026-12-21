@@ -29,7 +29,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
 
 /**
@@ -78,20 +80,60 @@ class AndroidLocalContentAccess(
 
     override suspend fun createTransferStagingFile(): TransferStagingFile = withContext(Dispatchers.IO) {
         val cacheDir = context.cacheDir
-        val stagingDir = File(cacheDir, "fcg_restore_staging")
-        if (!stagingDir.exists() && !stagingDir.mkdirs() && !stagingDir.isDirectory) {
-            throw IOException("Staging directory is unavailable")
+        val stagingDir = File(cacheDir, STAGING_DIR_NAME)
+        synchronized(stagingLock) {
+            if (!stagingDir.exists() && !stagingDir.mkdirs() && !stagingDir.isDirectory) {
+                throw IOException("Staging directory is unavailable")
+            }
+            val file = File.createTempFile(STAGING_FILE_PREFIX, STAGING_FILE_SUFFIX, stagingDir)
+            val output = FileOutputStream(file)
+            activeStagingFiles.add(file.absolutePath)
+            TransferStagingFile(
+                outputStream = output,
+                inputStreamFactory = { FileInputStream(file) },
+                cleanup = {
+                    try {
+                        output.close()
+                    } finally {
+                        activeStagingFiles.remove(file.absolutePath)
+                        if (file.exists()) file.delete()
+                    }
+                },
+            )
         }
-        val file = File.createTempFile("fcg-restore-", ".part", stagingDir)
-        val output = FileOutputStream(file)
-        TransferStagingFile(
-            outputStream = output,
-            inputStreamFactory = { FileInputStream(file) },
-            cleanup = {
-                output.close()
-                if (file.exists()) file.delete()
-            },
-        )
+    }
+
+    /**
+     * Best-effort startup cleanup for restore staging files left behind by process death.
+     * Only direct regular files with the FCG staging prefix/suffix inside the app cache staging
+     * directory are deleted; active staging files in this process and unrelated cache entries are
+     * left untouched. Never touches user media.
+     */
+    fun cleanupOrphanedStagingFiles(): Int = synchronized(stagingLock) {
+        val stagingDir = File(context.cacheDir, STAGING_DIR_NAME)
+        if (!stagingDir.isDirectory || Files.isSymbolicLink(stagingDir.toPath())) return@synchronized 0
+        val canonicalStagingDir = try {
+            stagingDir.canonicalFile
+        } catch (_: IOException) {
+            return@synchronized 0
+        }
+        val candidates = stagingDir.listFiles() ?: return@synchronized 0
+        var deleted = 0
+        for (file in candidates) {
+            val name = file.name
+            if (!name.startsWith(STAGING_FILE_PREFIX) || !name.endsWith(STAGING_FILE_SUFFIX)) continue
+            if (Files.isSymbolicLink(file.toPath())) continue
+            if (!file.isFile) continue
+            if (activeStagingFiles.contains(file.absolutePath)) continue
+            val canonicalFile = try {
+                file.canonicalFile
+            } catch (_: IOException) {
+                continue
+            }
+            if (canonicalFile.parentFile != canonicalStagingDir) continue
+            if (canonicalFile.delete()) deleted++
+        }
+        deleted
     }
 
     override suspend fun writeRestoredFile(request: RestoreWriteRequest): RestoreWriteResult =
@@ -202,7 +244,14 @@ class AndroidLocalContentAccess(
                 val publish = ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
-                resolver.update(insertedUri, publish, null, null)
+                val publishRows = resolver.update(insertedUri, publish, null, null)
+                if (publishRows <= 0) {
+                    deletePending(insertedUri)
+                    return@withContext RestoreWriteResult.Failed(
+                        ErrorCategory.UNKNOWN_REDACTED,
+                        "Restored file could not be published",
+                    )
+                }
                 published = true
                 val sourceIdentity = MediaStoreIdentity.forRow(target.collectionKey, rowId)
                 val localItem = LocalMediaItem(
@@ -360,5 +409,13 @@ class AndroidLocalContentAccess(
         for (byte in bytes) {
             append(String.format(Locale.ROOT, "%02x", byte.toInt() and 0xff))
         }
+    }
+
+    companion object {
+        const val STAGING_DIR_NAME = "fcg_restore_staging"
+        private const val STAGING_FILE_PREFIX = "fcg-restore-"
+        private const val STAGING_FILE_SUFFIX = ".part"
+        private val activeStagingFiles: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        private val stagingLock = Any()
     }
 }

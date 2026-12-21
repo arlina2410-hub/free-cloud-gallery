@@ -85,17 +85,16 @@ object RestorePreflight {
             )
         }
         val destination = input.destination
-        val destinationValidation = DestinationSelectionPolicy.validate(
+        val destinationValidation = DestinationSelectionPolicy.validateForRestore(
             kind = destination.kind,
             membershipConfirmed = destination.membershipConfirmed,
-            canPost = destination.canPost,
-            canUploadOriginal = destination.capabilities.canUploadOriginal,
+            canDownloadOriginal = destination.capabilities.canDownloadOriginal,
             availability = destination.availability,
         )
-        if (!destinationValidation.selectable || !destination.capabilities.canDownloadOriginal) {
+        if (!destinationValidation.selectable) {
             return PreflightOutcome.Blocked(
                 ErrorCategory.DESTINATION_UNAVAILABLE,
-                "Destination cannot retrieve original files",
+                destinationValidation.reason ?: "Destination cannot retrieve original files",
             )
         }
         val limit = destination.capabilities.maxDownloadBytes
