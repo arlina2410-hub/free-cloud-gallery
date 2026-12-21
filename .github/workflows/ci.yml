@@ -17,9 +17,6 @@ jobs:
     name: Android tests, lint and debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      ANDROID_HOME: ${{ runner.temp }}/android-sdk
-      ANDROID_SDK_ROOT: ${{ runner.temp }}/android-sdk
     steps:
       - name: Check out repository
         uses: actions/checkout@v7.0.1
@@ -34,6 +31,8 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4.0.4
+        env:
+          ANDROID_SDK_ROOT: ${{ runner.temp }}/android-sdk
         with:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
