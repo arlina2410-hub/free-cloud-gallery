@@ -1,0 +1,1017 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "7e8537eea74c648503b1f8c0923267d7",
+    "entities": [
+      {
+        "tableName": "local_media",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `sourceKind` TEXT NOT NULL, `sourceIdentity` TEXT NOT NULL, `contentUri` TEXT, `accessState` TEXT NOT NULL, `permissionState` TEXT NOT NULL, `displayName` TEXT NOT NULL, `mimeType` TEXT, `sizeBytes` INTEGER, `captureDateMillis` INTEGER, `dateModifiedMillis` INTEGER, `width` INTEGER, `height` INTEGER, `durationMs` INTEGER, `sha256` TEXT, `hashState` TEXT NOT NULL, `hidden` INTEGER NOT NULL, `folderId` TEXT, `folderName` TEXT, `lastIndexedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceKind",
+            "columnName": "sourceKind",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceIdentity",
+            "columnName": "sourceIdentity",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contentUri",
+            "columnName": "contentUri",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "accessState",
+            "columnName": "accessState",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "permissionState",
+            "columnName": "permissionState",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "displayName",
+            "columnName": "displayName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mimeType",
+            "columnName": "mimeType",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "sizeBytes",
+            "columnName": "sizeBytes",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "captureDateMillis",
+            "columnName": "captureDateMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "dateModifiedMillis",
+            "columnName": "dateModifiedMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "width",
+            "columnName": "width",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "height",
+            "columnName": "height",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "durationMs",
+            "columnName": "durationMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "sha256",
+            "columnName": "sha256",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "hashState",
+            "columnName": "hashState",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hidden",
+            "columnName": "hidden",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "folderId",
+            "columnName": "folderId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "folderName",
+            "columnName": "folderName",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "lastIndexedAtMillis",
+            "columnName": "lastIndexedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_local_media_sourceKind_sourceIdentity",
+            "unique": true,
+            "columnNames": [
+              "sourceKind",
+              "sourceIdentity"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_local_media_sourceKind_sourceIdentity` ON `${TABLE_NAME}` (`sourceKind`, `sourceIdentity`)"
+          }
+        ]
+      },
+      {
+        "tableName": "local_source_states",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`sourceKind` TEXT NOT NULL, `permissionState` TEXT NOT NULL, `availableCategoriesCsv` TEXT NOT NULL, `lastScanAtMillis` INTEGER NOT NULL, PRIMARY KEY(`sourceKind`))",
+        "fields": [
+          {
+            "fieldPath": "sourceKind",
+            "columnName": "sourceKind",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "permissionState",
+            "columnName": "permissionState",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "availableCategoriesCsv",
+            "columnName": "availableCategoriesCsv",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastScanAtMillis",
+            "columnName": "lastScanAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "sourceKind"
+          ]
+        }
+      },
+      {
+        "tableName": "destinations",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `provider` TEXT NOT NULL, `accountRef` TEXT NOT NULL, `kind` TEXT NOT NULL, `remotePeerId` TEXT NOT NULL, `displayName` TEXT NOT NULL, `canUploadOriginal` INTEGER NOT NULL, `canDownloadOriginal` INTEGER NOT NULL, `canEnumerateHistory` INTEGER NOT NULL, `canDelete` INTEGER NOT NULL, `canVerifyRemoteSize` INTEGER NOT NULL, `canVerifyRemoteSha256` INTEGER NOT NULL, `maxUploadBytes` INTEGER, `maxDownloadBytes` INTEGER, `membershipConfirmed` INTEGER NOT NULL, `canPost` INTEGER NOT NULL, `canReadHistory` INTEGER NOT NULL, `availability` TEXT NOT NULL, `lastVerifiedAtMillis` INTEGER, `activeForNewWork` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "provider",
+            "columnName": "provider",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "accountRef",
+            "columnName": "accountRef",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "kind",
+            "columnName": "kind",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "remotePeerId",
+            "columnName": "remotePeerId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "displayName",
+            "columnName": "displayName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "canUploadOriginal",
+            "columnName": "canUploadOriginal",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "canDownloadOriginal",
+            "columnName": "canDownloadOriginal",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "canEnumerateHistory",
+            "columnName": "canEnumerateHistory",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "canDelete",
+            "columnName": "canDelete",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "canVerifyRemoteSize",
+            "columnName": "canVerifyRemoteSize",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "canVerifyRemoteSha256",
+            "columnName": "canVerifyRemoteSha256",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "maxUploadBytes",
+            "columnName": "maxUploadBytes",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "maxDownloadBytes",
+            "columnName": "maxDownloadBytes",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "membershipConfirmed",
+            "columnName": "membershipConfirmed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "canPost",
+            "columnName": "canPost",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "canReadHistory",
+            "columnName": "canReadHistory",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "availability",
+            "columnName": "availability",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastVerifiedAtMillis",
+            "columnName": "lastVerifiedAtMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "activeForNewWork",
+            "columnName": "activeForNewWork",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "remote_backups",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `localMediaId` TEXT, `destinationId` TEXT NOT NULL, `remotePeerId` TEXT NOT NULL, `remoteMessageId` TEXT NOT NULL, `remoteFileReference` TEXT, `remoteFileSizeBytes` INTEGER, `sourceIdentity` TEXT, `originalDisplayName` TEXT NOT NULL, `originalMimeType` TEXT, `originalSizeBytes` INTEGER NOT NULL, `originalCaptureDateMillis` INTEGER, `uploadedAtMillis` INTEGER NOT NULL, `originalSha256` TEXT, `integrityLevel` TEXT NOT NULL, `integrityDetail` TEXT, `integrityVerifiedAtMillis` INTEGER NOT NULL, `status` TEXT NOT NULL, `confirmedAtMillis` INTEGER, `lastVerifiedAtMillis` INTEGER, `sourceSizeBytes` INTEGER, `sourceDateModifiedMillis` INTEGER, `versionGroupId` TEXT, `previousVersionId` TEXT, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "localMediaId",
+            "columnName": "localMediaId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "destinationId",
+            "columnName": "destinationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "remotePeerId",
+            "columnName": "remotePeerId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "remoteMessageId",
+            "columnName": "remoteMessageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "remoteFileReference",
+            "columnName": "remoteFileReference",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "remoteFileSizeBytes",
+            "columnName": "remoteFileSizeBytes",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "sourceIdentity",
+            "columnName": "sourceIdentity",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "originalDisplayName",
+            "columnName": "originalDisplayName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalMimeType",
+            "columnName": "originalMimeType",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "originalSizeBytes",
+            "columnName": "originalSizeBytes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalCaptureDateMillis",
+            "columnName": "originalCaptureDateMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "uploadedAtMillis",
+            "columnName": "uploadedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "originalSha256",
+            "columnName": "originalSha256",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "integrityLevel",
+            "columnName": "integrityLevel",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "integrityDetail",
+            "columnName": "integrityDetail",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "integrityVerifiedAtMillis",
+            "columnName": "integrityVerifiedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "confirmedAtMillis",
+            "columnName": "confirmedAtMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "lastVerifiedAtMillis",
+            "columnName": "lastVerifiedAtMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "sourceSizeBytes",
+            "columnName": "sourceSizeBytes",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "sourceDateModifiedMillis",
+            "columnName": "sourceDateModifiedMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "versionGroupId",
+            "columnName": "versionGroupId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "previousVersionId",
+            "columnName": "previousVersionId",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_remote_backups_destinationId_remotePeerId_remoteMessageId",
+            "unique": true,
+            "columnNames": [
+              "destinationId",
+              "remotePeerId",
+              "remoteMessageId"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_remote_backups_destinationId_remotePeerId_remoteMessageId` ON `${TABLE_NAME}` (`destinationId`, `remotePeerId`, `remoteMessageId`)"
+          },
+          {
+            "name": "index_remote_backups_localMediaId",
+            "unique": false,
+            "columnNames": [
+              "localMediaId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_remote_backups_localMediaId` ON `${TABLE_NAME}` (`localMediaId`)"
+          },
+          {
+            "name": "index_remote_backups_status",
+            "unique": false,
+            "columnNames": [
+              "status"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_remote_backups_status` ON `${TABLE_NAME}` (`status`)"
+          }
+        ]
+      },
+      {
+        "tableName": "backup_rules",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `categoriesCsv` TEXT NOT NULL, `networkPolicy` TEXT NOT NULL, `chargingOnly` INTEGER NOT NULL, `includeExistingMedia` INTEGER NOT NULL, `includeHidden` INTEGER NOT NULL, `enabled` INTEGER NOT NULL, `confirmedAtMillis` INTEGER, `createdAtMillis` INTEGER NOT NULL, `updatedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "name",
+            "columnName": "name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "categoriesCsv",
+            "columnName": "categoriesCsv",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "networkPolicy",
+            "columnName": "networkPolicy",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "chargingOnly",
+            "columnName": "chargingOnly",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "includeExistingMedia",
+            "columnName": "includeExistingMedia",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "includeHidden",
+            "columnName": "includeHidden",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "enabled",
+            "columnName": "enabled",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "confirmedAtMillis",
+            "columnName": "confirmedAtMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "createdAtMillis",
+            "columnName": "createdAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtMillis",
+            "columnName": "updatedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "backup_rule_folders",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`ruleId` TEXT NOT NULL, `folderId` TEXT NOT NULL, `excluded` INTEGER NOT NULL, PRIMARY KEY(`ruleId`, `folderId`, `excluded`))",
+        "fields": [
+          {
+            "fieldPath": "ruleId",
+            "columnName": "ruleId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "folderId",
+            "columnName": "folderId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "excluded",
+            "columnName": "excluded",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "ruleId",
+            "folderId",
+            "excluded"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_backup_rule_folders_ruleId",
+            "unique": false,
+            "columnNames": [
+              "ruleId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_backup_rule_folders_ruleId` ON `${TABLE_NAME}` (`ruleId`)"
+          }
+        ]
+      },
+      {
+        "tableName": "work_items",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `operation` TEXT NOT NULL, `provenance` TEXT NOT NULL, `localMediaId` TEXT, `remoteBackupId` TEXT, `newRemoteBackupId` TEXT, `destinationId` TEXT, `state` TEXT NOT NULL, `attemptCount` INTEGER NOT NULL, `lastErrorCategory` TEXT, `redactedErrorDetail` TEXT, `nextAttemptAtMillis` INTEGER, `progressBytes` INTEGER NOT NULL, `totalBytes` INTEGER, `networkPolicy` TEXT NOT NULL, `chargingOnly` INTEGER NOT NULL, `idempotencyKey` TEXT NOT NULL, `clientToken` TEXT NOT NULL, `leaseOwner` TEXT, `leaseExpiresAtMillis` INTEGER, `createdAtMillis` INTEGER NOT NULL, `updatedAtMillis` INTEGER NOT NULL, `confirmedAtMillis` INTEGER, `completedAtMillis` INTEGER, `restoreTargetLocationRef` TEXT, `explicitDuplicateRequested` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "operation",
+            "columnName": "operation",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "provenance",
+            "columnName": "provenance",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "localMediaId",
+            "columnName": "localMediaId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "remoteBackupId",
+            "columnName": "remoteBackupId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "newRemoteBackupId",
+            "columnName": "newRemoteBackupId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "destinationId",
+            "columnName": "destinationId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "attemptCount",
+            "columnName": "attemptCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastErrorCategory",
+            "columnName": "lastErrorCategory",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "redactedErrorDetail",
+            "columnName": "redactedErrorDetail",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "nextAttemptAtMillis",
+            "columnName": "nextAttemptAtMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "progressBytes",
+            "columnName": "progressBytes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalBytes",
+            "columnName": "totalBytes",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "networkPolicy",
+            "columnName": "networkPolicy",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "chargingOnly",
+            "columnName": "chargingOnly",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "idempotencyKey",
+            "columnName": "idempotencyKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "clientToken",
+            "columnName": "clientToken",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "leaseOwner",
+            "columnName": "leaseOwner",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "leaseExpiresAtMillis",
+            "columnName": "leaseExpiresAtMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "createdAtMillis",
+            "columnName": "createdAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtMillis",
+            "columnName": "updatedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "confirmedAtMillis",
+            "columnName": "confirmedAtMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "completedAtMillis",
+            "columnName": "completedAtMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "restoreTargetLocationRef",
+            "columnName": "restoreTargetLocationRef",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "explicitDuplicateRequested",
+            "columnName": "explicitDuplicateRequested",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_work_items_idempotencyKey",
+            "unique": true,
+            "columnNames": [
+              "idempotencyKey"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_work_items_idempotencyKey` ON `${TABLE_NAME}` (`idempotencyKey`)"
+          },
+          {
+            "name": "index_work_items_state",
+            "unique": false,
+            "columnNames": [
+              "state"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_work_items_state` ON `${TABLE_NAME}` (`state`)"
+          },
+          {
+            "name": "index_work_items_localMediaId",
+            "unique": false,
+            "columnNames": [
+              "localMediaId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_work_items_localMediaId` ON `${TABLE_NAME}` (`localMediaId`)"
+          },
+          {
+            "name": "index_work_items_remoteBackupId",
+            "unique": false,
+            "columnNames": [
+              "remoteBackupId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_work_items_remoteBackupId` ON `${TABLE_NAME}` (`remoteBackupId`)"
+          },
+          {
+            "name": "index_work_items_nextAttemptAtMillis",
+            "unique": false,
+            "columnNames": [
+              "nextAttemptAtMillis"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_work_items_nextAttemptAtMillis` ON `${TABLE_NAME}` (`nextAttemptAtMillis`)"
+          },
+          {
+            "name": "index_work_items_leaseExpiresAtMillis",
+            "unique": false,
+            "columnNames": [
+              "leaseExpiresAtMillis"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_work_items_leaseExpiresAtMillis` ON `${TABLE_NAME}` (`leaseExpiresAtMillis`)"
+          }
+        ]
+      },
+      {
+        "tableName": "restore_records",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `workItemId` TEXT NOT NULL, `remoteBackupId` TEXT NOT NULL, `destinationId` TEXT NOT NULL, `targetLocationRef` TEXT NOT NULL, `localMediaId` TEXT NOT NULL, `targetIdentity` TEXT NOT NULL, `restoredAtMillis` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "workItemId",
+            "columnName": "workItemId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "remoteBackupId",
+            "columnName": "remoteBackupId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "destinationId",
+            "columnName": "destinationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetLocationRef",
+            "columnName": "targetLocationRef",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "localMediaId",
+            "columnName": "localMediaId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetIdentity",
+            "columnName": "targetIdentity",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "restoredAtMillis",
+            "columnName": "restoredAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_restore_records_remoteBackupId_targetLocationRef",
+            "unique": false,
+            "columnNames": [
+              "remoteBackupId",
+              "targetLocationRef"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_restore_records_remoteBackupId_targetLocationRef` ON `${TABLE_NAME}` (`remoteBackupId`, `targetLocationRef`)"
+          },
+          {
+            "name": "index_restore_records_workItemId",
+            "unique": false,
+            "columnNames": [
+              "workItemId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_restore_records_workItemId` ON `${TABLE_NAME}` (`workItemId`)"
+          }
+        ]
+      },
+      {
+        "tableName": "archive_scans",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `destinationId` TEXT NOT NULL, `state` TEXT NOT NULL, `startedAtMillis` INTEGER NOT NULL, `completedAtMillis` INTEGER, `nextPageToken` TEXT, `pagesScanned` INTEGER NOT NULL, `itemsSeen` INTEGER NOT NULL, `itemsReconstructed` INTEGER NOT NULL, `lastErrorCategory` TEXT, `redactedDetail` TEXT, `updatedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "destinationId",
+            "columnName": "destinationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "startedAtMillis",
+            "columnName": "startedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "completedAtMillis",
+            "columnName": "completedAtMillis",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "nextPageToken",
+            "columnName": "nextPageToken",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "pagesScanned",
+            "columnName": "pagesScanned",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "itemsSeen",
+            "columnName": "itemsSeen",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "itemsReconstructed",
+            "columnName": "itemsReconstructed",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastErrorCategory",
+            "columnName": "lastErrorCategory",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "redactedDetail",
+            "columnName": "redactedDetail",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "updatedAtMillis",
+            "columnName": "updatedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_archive_scans_destinationId",
+            "unique": false,
+            "columnNames": [
+              "destinationId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_archive_scans_destinationId` ON `${TABLE_NAME}` (`destinationId`)"
+          }
+        ]
+      },
+      {
+        "tableName": "queue_state",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`key` INTEGER NOT NULL, `paused` INTEGER NOT NULL, `updatedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`key`))",
+        "fields": [
+          {
+            "fieldPath": "key",
+            "columnName": "key",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "paused",
+            "columnName": "paused",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtMillis",
+            "columnName": "updatedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "key"
+          ]
+        }
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '7e8537eea74c648503b1f8c0923267d7')"
+    ]
+  }
+}

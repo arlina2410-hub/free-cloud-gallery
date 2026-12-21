@@ -1,0 +1,28 @@
+# Gradle / Kotlin / Android build outputs
+.gradle/
+.kotlin/
+build/
+**/build/
+captures/
+.cxx/
+local.properties
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Secrets and signing material must never be committed
+*.jks
+*.keystore
+keystore.properties
+*.p12
+*.pem
+*.key
+.env
+.env.*
+
+# Local scratch
+.DS_Store
+Thumbs.db
