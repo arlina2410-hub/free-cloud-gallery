@@ -420,6 +420,21 @@ sealed interface RestoreEnqueueResult {
     data class Rejected(val category: ErrorCategory?, val detail: String) : RestoreEnqueueResult
 }
 
+sealed interface VerifyRemoteEnqueueResult {
+    data class Enqueued(val work: WorkItem, val created: Boolean) : VerifyRemoteEnqueueResult
+    data class Rejected(val category: ErrorCategory?, val detail: String) : VerifyRemoteEnqueueResult
+}
+
+sealed interface DeleteRemoteEnqueueResult {
+    data class Enqueued(val work: WorkItem, val created: Boolean) : DeleteRemoteEnqueueResult
+    data class Rejected(val category: ErrorCategory?, val detail: String) : DeleteRemoteEnqueueResult
+}
+
+sealed interface ReconcileEnqueueResult {
+    data class Enqueued(val work: WorkItem, val created: Boolean) : ReconcileEnqueueResult
+    data class Rejected(val category: ErrorCategory?, val detail: String) : ReconcileEnqueueResult
+}
+
 sealed interface WorkControlResult {
     data class Updated(val item: WorkItem) : WorkControlResult
     data object NotFound : WorkControlResult
@@ -434,6 +449,7 @@ class BackupQueueRepository(
     private val workDao = database.workDao()
     private val queueStateDao = database.queueStateDao()
     private val backupDao = database.remoteBackupDao()
+    private val destinationDao = database.destinationDao()
 
     suspend fun enqueueManualUpload(
         item: LocalMediaItem,
@@ -646,12 +662,157 @@ class BackupQueueRepository(
     }
 
     /**
-     * Explicit queue support classification. Only [WorkOperation.UPLOAD] and
-     * [WorkOperation.RESTORE] have queue-enqueue APIs and pump handlers. Remote verification,
-     * remote deletion and reconciliation are deferred to future dedicated work and are reported as
-     * [WorkQueueSupport.UNSUPPORTED_DEFERRED] rather than silently accepted as queue work. If an
-     * unsupported row is persisted directly, the pump marks it FAILED with
-     * [ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE] instead of leaving a stuck lease.
+     * Enqueues a remote-availability verification of a confirmed or unavailable remote backup.
+     * The stable key prevents implicit duplicate verification work; [requestNonce] allows a
+     * deliberate follow-up verification after an earlier check already completed. Verification
+     * never creates, modifies or deletes local media.
+     */
+    suspend fun enqueueVerifyRemote(
+        remoteBackupId: RemoteBackupId,
+        destinationId: DestinationId,
+        networkPolicy: NetworkPolicy,
+        chargingOnly: Boolean,
+        requestNonce: String? = null,
+    ): VerifyRemoteEnqueueResult {
+        val backup = backupDao.getById(remoteBackupId.value)?.toModel()
+            ?: return VerifyRemoteEnqueueResult.Rejected(ErrorCategory.REMOTE_UNAVAILABLE, "Remote backup was not found")
+        if (backup.destinationId != destinationId) {
+            return VerifyRemoteEnqueueResult.Rejected(
+                ErrorCategory.DESTINATION_UNAVAILABLE,
+                "Destination does not match the remote backup",
+            )
+        }
+        if (backup.status == RemoteBackupStatus.DELETED_REMOTE) {
+            return VerifyRemoteEnqueueResult.Rejected(
+                ErrorCategory.REMOTE_UNAVAILABLE,
+                "Remote backup was already deleted",
+            )
+        }
+        destinationDao.getById(destinationId.value)
+            ?: return VerifyRemoteEnqueueResult.Rejected(ErrorCategory.DESTINATION_UNAVAILABLE, "Destination was not found")
+        val key = IdempotencyKeys.verifyRemote(remoteBackupId, destinationId, requestNonce)
+        val now = timeProvider.nowMillis()
+        val candidate = WorkItem(
+            id = WorkItemId(StableIds.workItemId(key).value),
+            operation = WorkOperation.VERIFY_REMOTE,
+            provenance = WorkProvenance.VERIFY,
+            remoteBackupId = remoteBackupId,
+            destinationId = destinationId,
+            state = WorkState.QUEUED,
+            attemptCount = 0,
+            networkPolicy = networkPolicy,
+            chargingOnly = chargingOnly,
+            idempotencyKey = key,
+            clientToken = "fcg-verify-remote-" + StableIds.sha256Hex(key),
+            createdAtMillis = now,
+            updatedAtMillis = now,
+        )
+        val (work, created) = insertOrGetWork(candidate)
+        return VerifyRemoteEnqueueResult.Enqueued(work, created)
+    }
+
+    /**
+     * Enqueues explicit remote deletion for a backup whose destination advertises delete support.
+     * No local media record or file is deleted or altered by this work kind.
+     */
+    suspend fun enqueueDeleteRemote(
+        remoteBackupId: RemoteBackupId,
+        networkPolicy: NetworkPolicy,
+        chargingOnly: Boolean,
+    ): DeleteRemoteEnqueueResult {
+        val backup = backupDao.getById(remoteBackupId.value)?.toModel()
+            ?: return DeleteRemoteEnqueueResult.Rejected(ErrorCategory.REMOTE_UNAVAILABLE, "Remote backup was not found")
+        val destinationId = backup.destinationId
+        val destination = destinationDao.getById(destinationId.value)?.toModel()
+            ?: return DeleteRemoteEnqueueResult.Rejected(ErrorCategory.DESTINATION_UNAVAILABLE, "Destination was not found")
+        if (backup.status == RemoteBackupStatus.DELETED_REMOTE) {
+            return DeleteRemoteEnqueueResult.Rejected(
+                ErrorCategory.REMOTE_UNAVAILABLE,
+                "Remote backup was already deleted",
+            )
+        }
+        if (!destination.capabilities.canDelete) {
+            return DeleteRemoteEnqueueResult.Rejected(
+                ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                "Destination does not support remote deletion",
+            )
+        }
+        val key = IdempotencyKeys.deleteRemote(remoteBackupId, destinationId)
+        val now = timeProvider.nowMillis()
+        val candidate = WorkItem(
+            id = WorkItemId(StableIds.workItemId(key).value),
+            operation = WorkOperation.DELETE_REMOTE,
+            provenance = WorkProvenance.DELETE,
+            remoteBackupId = remoteBackupId,
+            destinationId = destinationId,
+            state = WorkState.QUEUED,
+            attemptCount = 0,
+            networkPolicy = networkPolicy,
+            chargingOnly = chargingOnly,
+            idempotencyKey = key,
+            clientToken = "fcg-delete-remote-" + StableIds.sha256Hex(key),
+            createdAtMillis = now,
+            updatedAtMillis = now,
+        )
+        val (work, created) = insertOrGetWork(candidate)
+        return DeleteRemoteEnqueueResult.Enqueued(work, created)
+    }
+
+    /**
+     * Enqueues an availability reconciliation pass for one destination. [requestNonce] allows an
+     * explicit new pass after the default reconciliation work item has completed. Reconciliation
+     * only updates remote status records and never deletes local or remote media.
+     */
+    suspend fun enqueueReconcile(
+        destinationId: DestinationId,
+        networkPolicy: NetworkPolicy,
+        chargingOnly: Boolean,
+        requestNonce: String? = null,
+    ): ReconcileEnqueueResult {
+        destinationDao.getById(destinationId.value)
+            ?: return ReconcileEnqueueResult.Rejected(ErrorCategory.DESTINATION_UNAVAILABLE, "Destination was not found")
+        val key = IdempotencyKeys.reconcile(destinationId, requestNonce)
+        val now = timeProvider.nowMillis()
+        val candidate = WorkItem(
+            id = WorkItemId(StableIds.workItemId(key).value),
+            operation = WorkOperation.RECONCILE,
+            provenance = WorkProvenance.RECONCILE,
+            destinationId = destinationId,
+            state = WorkState.QUEUED,
+            attemptCount = 0,
+            networkPolicy = networkPolicy,
+            chargingOnly = chargingOnly,
+            idempotencyKey = key,
+            clientToken = "fcg-reconcile-" + StableIds.sha256Hex(key),
+            createdAtMillis = now,
+            updatedAtMillis = now,
+        )
+        val (work, created) = insertOrGetWork(candidate)
+        return ReconcileEnqueueResult.Enqueued(work, created)
+    }
+
+    private suspend fun insertOrGetWork(candidate: WorkItem): Pair<WorkItem, Boolean> =
+        database.withTransaction {
+            val existingByKey = workDao.getByIdempotencyKey(candidate.idempotencyKey)
+            if (existingByKey != null) {
+                existingByKey.toModel() to false
+            } else {
+                val inserted = workDao.insertIgnore(candidate.toEntity())
+                if (inserted == -1L) {
+                    val raced = workDao.getByIdempotencyKey(candidate.idempotencyKey)
+                        ?: error("Work item insert was ignored without an existing row")
+                    raced.toModel() to false
+                } else {
+                    candidate to true
+                }
+            }
+        }
+
+    /**
+     * Explicit queue support classification. All five [WorkOperation] values have enqueue APIs
+     * and pump handlers in this implementation, so every operation reports
+     * [WorkQueueSupport.SUPPORTED]. Unknown future categories must add an explicit handler and
+     * truthful completion evidence rather than being silently accepted as executable work.
      */
     fun operationSupport(operation: WorkOperation): WorkQueueSupport = operation.queueSupport
 

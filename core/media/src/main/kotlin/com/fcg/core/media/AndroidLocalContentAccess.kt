@@ -145,8 +145,8 @@ class AndroidLocalContentAccess(
                 )
             val safeName = RestoreFileNamePolicy.sanitize(request.originalDisplayName)
             val mimeType = request.mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(safeName)
-            val existingNames = try {
-                queryExistingNames(target)
+            val existingRows = try {
+                queryPublishedRestoreRows(target)
             } catch (_: SecurityException) {
                 return@withContext RestoreWriteResult.Failed(
                     ErrorCategory.PERMISSION_REVOKED,
@@ -158,12 +158,39 @@ class AndroidLocalContentAccess(
                     "Restore destination could not be inspected",
                 )
             }
-            val existingMatch = existingNames.firstOrNull { it.equals(safeName, ignoreCase = true) }
+            val existingNames = existingRows.mapTo(LinkedHashSet()) { it.displayName }
+            val existingMatches = existingRows.filter { it.displayName.equals(safeName, ignoreCase = true) }
             val displayName = if (request.explicitDuplicateRequested) {
                 RestoreFileNamePolicy.uniqueName(safeName, existingNames)
             } else {
-                if (existingMatch != null) {
-                    return@withContext RestoreWriteResult.Conflict(existingDisplayName = existingMatch)
+                if (existingMatches.isNotEmpty()) {
+                    if (request.reuseVerifiedExistingFile) {
+                        var permissionFailure: RestoreWriteResult.Failed? = null
+                        for (candidate in existingMatches) {
+                            val candidateUri = ContentUris.withAppendedId(target.collectionUri, candidate.id)
+                            val adopted = try {
+                                verifyPublishedRestoreCandidate(candidate, target, candidateUri, request)
+                            } catch (_: SecurityException) {
+                                permissionFailure = RestoreWriteResult.Failed(
+                                    ErrorCategory.PERMISSION_REVOKED,
+                                    "Media library permission is required to restore files",
+                                )
+                                null
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (adopted != null) {
+                                return@withContext RestoreWriteResult.Written(
+                                    localItem = adopted,
+                                    targetIdentity = candidateUri.toString(),
+                                )
+                            }
+                        }
+                        permissionFailure?.let { return@withContext it }
+                    }
+                    return@withContext RestoreWriteResult.Conflict(
+                        existingDisplayName = existingMatches.first().displayName,
+                    )
                 }
                 safeName
             }
@@ -253,28 +280,15 @@ class AndroidLocalContentAccess(
                     )
                 }
                 published = true
-                val sourceIdentity = MediaStoreIdentity.forRow(target.collectionKey, rowId)
-                val localItem = LocalMediaItem(
-                    id = StableIds.localMediaId(LocalSourceKind.MEDIASTORE, sourceIdentity),
-                    sourceKind = LocalSourceKind.MEDIASTORE,
-                    sourceIdentity = sourceIdentity,
-                    contentUri = insertedUri.toString(),
-                    accessState = LocalAccessState.ACCESSIBLE,
-                    permissionState = MediaPermissionState.FULL,
+                val localItem = restoredLocalItem(
+                    target = target,
+                    rowId = rowId,
+                    uri = insertedUri,
                     displayName = displayName,
                     mimeType = mimeType,
                     sizeBytes = total,
-                    captureDateMillis = null,
-                    dateModifiedMillis = request.nowMillis,
-                    width = null,
-                    height = null,
-                    durationMs = null,
                     sha256 = sha256,
-                    hashState = HashState.COMPUTED,
-                    hidden = false,
-                    folderId = "mediastore:${target.collectionKey}:path:${target.relativePath}",
-                    folderName = target.relativePath.trimEnd('/').substringAfterLast('/').ifBlank { "FCG" },
-                    lastIndexedAtMillis = request.nowMillis,
+                    nowMillis = request.nowMillis,
                 )
                 RestoreWriteResult.Written(localItem = localItem, targetIdentity = insertedUri.toString())
             } catch (_: SecurityException) {
@@ -325,26 +339,126 @@ class AndroidLocalContentAccess(
         }
     }
 
-    private fun queryExistingNames(target: RestoreTarget): Set<String> {
-        val names = LinkedHashSet<String>()
+    private data class PublishedRestoreRow(
+        val id: Long,
+        val displayName: String,
+        val mimeType: String?,
+    )
+
+    private fun queryPublishedRestoreRows(target: RestoreTarget): List<PublishedRestoreRow> {
+        val rows = ArrayList<PublishedRestoreRow>()
         val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} = ?"
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.IS_PENDING,
+        )
         resolver.query(
             target.collectionUri,
-            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+            projection,
             selection,
             arrayOf(target.relativePath),
             null,
         )?.use { cursor ->
-            val index = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-            if (index >= 0) {
-                while (cursor.moveToNext()) {
-                    if (!cursor.isNull(index)) {
-                        cursor.getString(index)?.takeIf { it.isNotBlank() }?.let { names += it }
-                    }
+            val idIndex = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+            val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+            val mimeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+            val pendingIndex = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+            if (idIndex < 0 || nameIndex < 0) return rows
+            while (cursor.moveToNext()) {
+                if (cursor.isNull(idIndex) || cursor.isNull(nameIndex)) continue
+                val pending = if (pendingIndex >= 0 && !cursor.isNull(pendingIndex)) {
+                    cursor.getInt(pendingIndex)
+                } else {
+                    0
                 }
+                if (pending != 0) continue
+                val name = cursor.getString(nameIndex)?.takeIf { it.isNotBlank() } ?: continue
+                val mime = if (mimeIndex >= 0 && !cursor.isNull(mimeIndex)) {
+                    cursor.getString(mimeIndex)
+                } else {
+                    null
+                }
+                rows += PublishedRestoreRow(cursor.getLong(idIndex), name, mime)
             }
         }
-        return names
+        return rows
+    }
+
+    private fun verifyPublishedRestoreCandidate(
+        row: PublishedRestoreRow,
+        target: RestoreTarget,
+        uri: Uri,
+        request: RestoreWriteRequest,
+    ): LocalMediaItem? {
+        val expectedSha = request.expectedSha256?.takeIf { it.length == 64 } ?: return null
+        val expectedSize = request.expectedSizeBytes
+        val digest = MessageDigest.getInstance("SHA-256")
+        var total = 0L
+        val input = resolver.openInputStream(uri) ?: return null
+        input.use { stream ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                if (read == 0) continue
+                total += read
+                if (total > expectedSize) return null
+                digest.update(buffer, 0, read)
+            }
+        }
+        if (total != expectedSize) return null
+        val sha256 = toHex(digest.digest())
+        if (!expectedSha.equals(sha256, ignoreCase = true)) return null
+        val mimeType = row.mimeType?.takeIf { it.isNotBlank() }
+            ?: request.mimeType?.takeIf { it.isNotBlank() }
+            ?: guessMimeType(row.displayName)
+        return restoredLocalItem(
+            target = target,
+            rowId = row.id,
+            uri = uri,
+            displayName = row.displayName,
+            mimeType = mimeType,
+            sizeBytes = total,
+            sha256 = sha256,
+            nowMillis = request.nowMillis,
+        )
+    }
+
+    private fun restoredLocalItem(
+        target: RestoreTarget,
+        rowId: Long,
+        uri: Uri,
+        displayName: String,
+        mimeType: String?,
+        sizeBytes: Long,
+        sha256: String,
+        nowMillis: Long,
+    ): LocalMediaItem {
+        val sourceIdentity = MediaStoreIdentity.forRow(target.collectionKey, rowId)
+        return LocalMediaItem(
+            id = StableIds.localMediaId(LocalSourceKind.MEDIASTORE, sourceIdentity),
+            sourceKind = LocalSourceKind.MEDIASTORE,
+            sourceIdentity = sourceIdentity,
+            contentUri = uri.toString(),
+            accessState = LocalAccessState.ACCESSIBLE,
+            permissionState = MediaPermissionState.FULL,
+            displayName = displayName,
+            mimeType = mimeType,
+            sizeBytes = sizeBytes,
+            captureDateMillis = null,
+            dateModifiedMillis = nowMillis,
+            width = null,
+            height = null,
+            durationMs = null,
+            sha256 = sha256,
+            hashState = HashState.COMPUTED,
+            hidden = false,
+            folderId = "mediastore:${target.collectionKey}:path:${target.relativePath}",
+            folderName = target.relativePath.trimEnd('/').substringAfterLast('/').ifBlank { "FCG" },
+            lastIndexedAtMillis = nowMillis,
+        )
     }
 
     private fun deletePending(uri: Uri) {

@@ -107,6 +107,42 @@ class BackupCoordinator(
         explicitDuplicateNonce = explicitDuplicateNonce,
     )
 
+    suspend fun queueVerifyRemote(
+        remoteBackupId: RemoteBackupId,
+        destinationId: DestinationId,
+        networkPolicy: NetworkPolicy,
+        chargingOnly: Boolean,
+        requestNonce: String? = null,
+    ): VerifyRemoteEnqueueResult = queueRepository.enqueueVerifyRemote(
+        remoteBackupId = remoteBackupId,
+        destinationId = destinationId,
+        networkPolicy = networkPolicy,
+        chargingOnly = chargingOnly,
+        requestNonce = requestNonce,
+    )
+
+    suspend fun queueDeleteRemote(
+        remoteBackupId: RemoteBackupId,
+        networkPolicy: NetworkPolicy,
+        chargingOnly: Boolean,
+    ): DeleteRemoteEnqueueResult = queueRepository.enqueueDeleteRemote(
+        remoteBackupId = remoteBackupId,
+        networkPolicy = networkPolicy,
+        chargingOnly = chargingOnly,
+    )
+
+    suspend fun queueReconcile(
+        destinationId: DestinationId,
+        networkPolicy: NetworkPolicy,
+        chargingOnly: Boolean,
+        requestNonce: String? = null,
+    ): ReconcileEnqueueResult = queueRepository.enqueueReconcile(
+        destinationId = destinationId,
+        networkPolicy = networkPolicy,
+        chargingOnly = chargingOnly,
+        requestNonce = requestNonce,
+    )
+
     private sealed interface HashOutcome {
         data class Hashed(val item: LocalMediaItem, val fingerprint: SourceFingerprint) : HashOutcome
         data class Failed(val category: ErrorCategory, val detail: String) : HashOutcome

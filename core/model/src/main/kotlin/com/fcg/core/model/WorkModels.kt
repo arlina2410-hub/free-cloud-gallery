@@ -14,8 +14,12 @@ enum class WorkOperation {
 
     val queueSupport: WorkQueueSupport
         get() = when (this) {
-            UPLOAD, RESTORE -> WorkQueueSupport.SUPPORTED
-            VERIFY_REMOTE, DELETE_REMOTE, RECONCILE -> WorkQueueSupport.UNSUPPORTED_DEFERRED
+            UPLOAD,
+            RESTORE,
+            VERIFY_REMOTE,
+            DELETE_REMOTE,
+            RECONCILE,
+            -> WorkQueueSupport.SUPPORTED
         }
 
     val isQueueExecutable: Boolean
@@ -33,8 +37,9 @@ enum class WorkProvenance {
 
 /**
  * Persisted queue states corresponding to the truthful states required by PRD FR-065.
- * Upload work becomes CONFIRMED only from VERIFYING with explicit confirmation evidence;
- * restore work becomes COMPLETED only with local-write evidence.
+ * Upload work becomes CONFIRMED only from VERIFYING with remote-confirmation evidence.
+ * Restore, remote verification, explicit remote deletion and reconciliation work become
+ * COMPLETED only from VERIFYING with operation-specific completion evidence.
  */
 enum class WorkState {
     QUEUED,
@@ -58,6 +63,9 @@ data class CompletionEvidence(
     val remoteReferencePersisted: Boolean = false,
     val localRestorePersisted: Boolean = false,
     val integrityMismatch: Boolean = false,
+    val remoteAvailabilityChecked: Boolean = false,
+    val remoteDeletionConfirmed: Boolean = false,
+    val reconciliationCompleted: Boolean = false,
 )
 
 data class WorkItem(
@@ -100,19 +108,34 @@ data class WorkItem(
         require(state != WorkState.CONFIRMED || operation == WorkOperation.UPLOAD) {
             "CONFIRMED is only valid for upload work"
         }
-        require(state != WorkState.COMPLETED || operation == WorkOperation.RESTORE) {
-            "COMPLETED is only valid for restore work"
+        require(state != WorkState.COMPLETED || operation != WorkOperation.UPLOAD) {
+            "COMPLETED is not valid for upload work; confirmed uploads use CONFIRMED"
         }
-        if (operation == WorkOperation.UPLOAD) {
-            require(localMediaId != null) { "Upload work requires a local media id" }
-            require(destinationId != null) { "Upload work requires a destination id" }
-            require(newRemoteBackupId != null) { "Upload work requires a target backup id" }
-        }
-        if (operation == WorkOperation.RESTORE) {
-            require(remoteBackupId != null) { "Restore work requires a remote backup id" }
-            require(destinationId != null) { "Restore work requires a destination id" }
-            require(!restoreTargetLocationRef.isNullOrBlank()) {
-                "Restore work requires a target location reference"
+        when (operation) {
+            WorkOperation.UPLOAD -> {
+                require(localMediaId != null) { "Upload work requires a local media id" }
+                require(destinationId != null) { "Upload work requires a destination id" }
+                require(newRemoteBackupId != null) { "Upload work requires a target backup id" }
+            }
+            WorkOperation.RESTORE -> {
+                require(remoteBackupId != null) { "Restore work requires a remote backup id" }
+                require(destinationId != null) { "Restore work requires a destination id" }
+                require(!restoreTargetLocationRef.isNullOrBlank()) {
+                    "Restore work requires a target location reference"
+                }
+            }
+            WorkOperation.VERIFY_REMOTE,
+            WorkOperation.DELETE_REMOTE,
+            -> {
+                require(remoteBackupId != null) {
+                    "${operation.name} work requires a remote backup id"
+                }
+                require(destinationId != null) {
+                    "${operation.name} work requires a destination id"
+                }
+            }
+            WorkOperation.RECONCILE -> {
+                require(destinationId != null) { "RECONCILE work requires a destination id" }
             }
         }
     }
@@ -252,15 +275,35 @@ object WorkStateMachine {
             }
         }
         if (target == WorkState.COMPLETED) {
-            if (item.operation != WorkOperation.RESTORE) {
-                return TransitionResult.Rejected("Only restore work can become COMPLETED")
-            }
             val evidence = completion
-            if (evidence == null || !evidence.localRestorePersisted) {
-                return TransitionResult.Rejected("COMPLETED requires a verified persisted local restore")
+            if (evidence == null) {
+                return TransitionResult.Rejected("COMPLETED requires operation completion evidence")
             }
             if (evidence.integrityMismatch) {
                 return TransitionResult.Rejected("COMPLETED cannot be used when integrity mismatched")
+            }
+            when (item.operation) {
+                WorkOperation.UPLOAD -> return TransitionResult.Rejected(
+                    "Upload work completes as CONFIRMED, not COMPLETED",
+                )
+                WorkOperation.RESTORE -> if (!evidence.localRestorePersisted) {
+                    return TransitionResult.Rejected("COMPLETED for restore requires a verified persisted local restore")
+                }
+                WorkOperation.VERIFY_REMOTE -> if (!evidence.remoteAvailabilityChecked) {
+                    return TransitionResult.Rejected(
+                        "COMPLETED for remote verification requires remote availability evidence",
+                    )
+                }
+                WorkOperation.DELETE_REMOTE -> if (!evidence.remoteDeletionConfirmed) {
+                    return TransitionResult.Rejected(
+                        "COMPLETED for remote deletion requires remote deletion confirmation evidence",
+                    )
+                }
+                WorkOperation.RECONCILE -> if (!evidence.reconciliationCompleted) {
+                    return TransitionResult.Rejected(
+                        "COMPLETED for reconciliation requires reconciliation completion evidence",
+                    )
+                }
             }
         }
         if (target == WorkState.UPLOADING && item.operation != WorkOperation.UPLOAD) {
@@ -455,6 +498,25 @@ object IdempotencyKeys {
     fun deleteRemote(remoteBackupId: RemoteBackupId, destinationId: DestinationId): String =
         "delete-remote|${remoteBackupId.value}|${destinationId.value}"
 
-    fun verifyRemote(remoteBackupId: RemoteBackupId, destinationId: DestinationId): String =
-        "verify-remote|${remoteBackupId.value}|${destinationId.value}"
+    fun verifyRemote(
+        remoteBackupId: RemoteBackupId,
+        destinationId: DestinationId,
+        requestNonce: String? = null,
+    ): String {
+        val base = "verify-remote|${remoteBackupId.value}|${destinationId.value}"
+        return if (requestNonce.isNullOrBlank()) {
+            base
+        } else {
+            "verify-request|${StableIds.sha256Hex(requestNonce)}|$base"
+        }
+    }
+
+    fun reconcile(destinationId: DestinationId, requestNonce: String? = null): String {
+        val base = "reconcile|${destinationId.value}"
+        return if (requestNonce.isNullOrBlank()) {
+            base
+        } else {
+            "reconcile-request|${StableIds.sha256Hex(requestNonce)}|$base"
+        }
+    }
 }

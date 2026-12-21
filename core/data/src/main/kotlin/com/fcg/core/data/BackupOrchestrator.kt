@@ -38,6 +38,7 @@ import com.fcg.core.telegramapi.AuthFlowState
 import com.fcg.core.telegramapi.ContentStreamProvider
 import com.fcg.core.telegramapi.GatewayError
 import com.fcg.core.telegramapi.GatewayResult
+import com.fcg.core.telegramapi.RemoteAvailabilityStatus
 import com.fcg.core.telegramapi.RemoteUploadRequest
 import com.fcg.core.telegramapi.TelegramGateway
 import kotlinx.coroutines.CancellationException
@@ -50,7 +51,8 @@ class LeaseLostException : IllegalStateException("Worker no longer owns the work
 private class LocalStreamUnavailableException : Exception("Local original stream is unavailable")
 
 /**
- * Executes queued upload and restore work against the provider-neutral [TelegramGateway] boundary.
+ * Executes queued upload, restore, remote verification, explicit remote deletion and availability
+ * reconciliation work against the provider-neutral [TelegramGateway] boundary.
  *
  * Guarantees enforced here:
  * - work is lease-owned; expired leases are recovered to QUEUED without false confirmation;
@@ -58,7 +60,11 @@ private class LocalStreamUnavailableException : Exception("Local original stream
  * - original bytes are streamed without compression/transcoding; SHA-256 and size are verified;
  * - upload confirmation and remote-reference persistence commit in one database transaction;
  * - ambiguous uploads reconcile via the stable client token instead of duplicating remote copies;
- * - restore bytes are staged, verified, then published; failures never mark restore COMPLETED.
+ * - restore bytes are staged, verified, then published; a retry adopts an exact-byte matching
+ *   published file left by process death rather than creating a duplicate; failures never mark
+ *   restore COMPLETED;
+ * - remote verification, deletion and reconciliation mutate remote records only with the matching
+ *   operation-specific evidence, and deletion/reconciliation never delete local media.
  */
 class BackupOrchestrator(
     private val database: FcgDatabase,
@@ -77,6 +83,7 @@ class BackupOrchestrator(
     private val localDao = database.localMediaDao()
     private val destinationDao = database.destinationDao()
     private val restoreDao = database.restoreRecordDao()
+    private val archiveReconciliation = ArchiveReconstructionService(database, gateway, timeProvider)
 
     data class PumpResult(
         val recoveredLeases: Int,
@@ -107,15 +114,9 @@ class BackupOrchestrator(
                 startedTransfer = when (leased.operation) {
                     WorkOperation.UPLOAD -> processUpload(leased)
                     WorkOperation.RESTORE -> processRestore(leased)
-                    else -> {
-                        // Unsupported queue operations fail honestly instead of pretending to run.
-                        val updated = failOwned(
-                            item = leased,
-                            category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
-                            detail = "Unsupported work operation ${leased.operation.name}",
-                        )
-                        updated != null
-                    }
+                    WorkOperation.VERIFY_REMOTE -> processVerifyRemote(leased)
+                    WorkOperation.DELETE_REMOTE -> processDeleteRemote(leased)
+                    WorkOperation.RECONCILE -> processReconcile(leased)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -490,6 +491,7 @@ class BackupOrchestrator(
                             explicitDuplicateRequested = item.explicitDuplicateRequested,
                             nowMillis = writeNow,
                             content = input,
+                            reuseVerifiedExistingFile = true,
                         ),
                     )
                 }
@@ -565,6 +567,218 @@ class BackupOrchestrator(
             }
             staging.delete()
         }
+    }
+
+    private suspend fun processVerifyRemote(leased: WorkItem): Boolean {
+        var item = preconditionsMet(leased) ?: return false
+        val remoteId = item.remoteBackupId
+        val destinationId = item.destinationId
+        if (remoteId == null || destinationId == null) {
+            failOwned(item, ErrorCategory.REMOTE_UNAVAILABLE, detail = "Queued remote verification is missing metadata")
+            return true
+        }
+        item = transitionOwned(item, WorkState.PREPARING) { current ->
+            current.copy(attemptCount = current.attemptCount + 1, progressBytes = 0)
+        }
+        if (destinationDao.getById(destinationId.value) == null) {
+            failOwned(item, ErrorCategory.DESTINATION_UNAVAILABLE, detail = "Verification destination was not found")
+            return true
+        }
+        val remote = backupDao.getById(remoteId.value)?.toModel()
+        if (remote == null) {
+            failOwned(item, ErrorCategory.REMOTE_UNAVAILABLE, detail = "Remote backup record was not found")
+            return true
+        }
+        if (remote.destinationId != destinationId) {
+            failOwned(item, ErrorCategory.DESTINATION_UNAVAILABLE, detail = "Remote backup destination does not match")
+            return true
+        }
+        if (remote.status == RemoteBackupStatus.DELETED_REMOTE) {
+            failOwned(item, ErrorCategory.REMOTE_UNAVAILABLE, detail = "Remote backup was already deleted")
+            return true
+        }
+        item = transitionOwned(item, WorkState.VERIFYING)
+        val availability = when (val result = gateway.checkRemoteAvailability(remote.remoteReference)) {
+            is GatewayResult.Failure -> {
+                failOwned(item, result.error.category, result.error.retryAfterSeconds, result.error.safeDetail)
+                return true
+            }
+            is GatewayResult.Success -> result.value
+        }
+        val now = timeProvider.nowMillis()
+        database.withTransaction {
+            val current = workDao.getById(item.id.value)?.toModel() ?: throw LeaseLostException()
+            if (!isLeaseOwnedByWorker(current, now) || current.state != WorkState.VERIFYING) {
+                throw LeaseLostException()
+            }
+            val currentRemote = backupDao.getById(remoteId.value)?.toModel()
+                ?: throw IllegalStateException("Remote backup record disappeared during verification")
+            if (currentRemote.destinationId != destinationId) {
+                throw IllegalStateException("Remote backup destination changed during verification")
+            }
+            val updatedRemote = when (availability) {
+                RemoteAvailabilityStatus.AVAILABLE -> when (currentRemote.status) {
+                    RemoteBackupStatus.CONFIRMED,
+                    RemoteBackupStatus.REMOTE_UNAVAILABLE,
+                    -> currentRemote.markRemoteVerified(now)
+                    RemoteBackupStatus.DELETED_REMOTE -> currentRemote
+                }
+                RemoteAvailabilityStatus.MISSING,
+                RemoteAvailabilityStatus.ACCESS_DENIED,
+                -> if (currentRemote.status == RemoteBackupStatus.CONFIRMED) {
+                    currentRemote.markRemoteUnavailable(now)
+                } else {
+                    currentRemote
+                }
+                RemoteAvailabilityStatus.UNKNOWN -> currentRemote
+            }
+            if (updatedRemote != currentRemote) {
+                backupDao.update(updatedRemote.toEntity())
+            }
+            val transition = WorkStateMachine.transition(
+                item = current,
+                target = WorkState.COMPLETED,
+                nowMillis = now,
+                completion = CompletionEvidence(remoteAvailabilityChecked = true),
+            )
+            when (transition) {
+                is TransitionResult.Accepted -> workDao.update(transition.item.toEntity())
+                is TransitionResult.Rejected -> throw IllegalStateException(transition.reason)
+            }
+        }
+        return true
+    }
+
+    private suspend fun processDeleteRemote(leased: WorkItem): Boolean {
+        var item = preconditionsMet(leased) ?: return false
+        val remoteId = item.remoteBackupId
+        val destinationId = item.destinationId
+        if (remoteId == null || destinationId == null) {
+            failOwned(item, ErrorCategory.REMOTE_UNAVAILABLE, detail = "Queued remote deletion is missing metadata")
+            return true
+        }
+        item = transitionOwned(item, WorkState.PREPARING) { current ->
+            current.copy(attemptCount = current.attemptCount + 1, progressBytes = 0)
+        }
+        val destination = destinationDao.getById(destinationId.value)?.toModel()
+        if (destination == null) {
+            failOwned(item, ErrorCategory.DESTINATION_UNAVAILABLE, detail = "Remote deletion destination was not found")
+            return true
+        }
+        if (!destination.capabilities.canDelete) {
+            failOwned(
+                item,
+                ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                detail = "Destination does not support remote deletion",
+            )
+            return true
+        }
+        val remote = backupDao.getById(remoteId.value)?.toModel()
+        if (remote == null) {
+            failOwned(item, ErrorCategory.REMOTE_UNAVAILABLE, detail = "Remote backup record was not found")
+            return true
+        }
+        if (remote.destinationId != destinationId) {
+            failOwned(item, ErrorCategory.DESTINATION_UNAVAILABLE, detail = "Remote backup destination does not match")
+            return true
+        }
+        item = transitionOwned(item, WorkState.VERIFYING)
+        if (remote.status != RemoteBackupStatus.DELETED_REMOTE) {
+            val failure = when (val deletion = gateway.deleteRemote(remote.remoteReference)) {
+                is GatewayResult.Success -> null
+                is GatewayResult.Failure -> deletion.error
+            }
+            if (failure != null) {
+                var confirmedMissing = false
+                var reportedFailure: GatewayError = failure
+                if (failure.category == ErrorCategory.REMOTE_UNAVAILABLE) {
+                    when (val availability = gateway.checkRemoteAvailability(remote.remoteReference)) {
+                        is GatewayResult.Success -> {
+                            if (availability.value == RemoteAvailabilityStatus.MISSING) {
+                                confirmedMissing = true
+                            }
+                        }
+                        is GatewayResult.Failure -> reportedFailure = availability.error
+                    }
+                }
+                if (!confirmedMissing) {
+                    failOwned(
+                        item,
+                        reportedFailure.category,
+                        reportedFailure.retryAfterSeconds,
+                        reportedFailure.safeDetail,
+                    )
+                    return true
+                }
+            }
+        }
+        val now = timeProvider.nowMillis()
+        database.withTransaction {
+            val current = workDao.getById(item.id.value)?.toModel() ?: throw LeaseLostException()
+            if (!isLeaseOwnedByWorker(current, now) || current.state != WorkState.VERIFYING) {
+                throw LeaseLostException()
+            }
+            val currentRemote = backupDao.getById(remoteId.value)?.toModel()
+                ?: throw IllegalStateException("Remote backup record disappeared during deletion")
+            if (currentRemote.destinationId != destinationId) {
+                throw IllegalStateException("Remote backup destination changed during deletion")
+            }
+            if (currentRemote.status != RemoteBackupStatus.DELETED_REMOTE) {
+                backupDao.update(currentRemote.markDeletedRemote(now).toEntity())
+            }
+            val transition = WorkStateMachine.transition(
+                item = current,
+                target = WorkState.COMPLETED,
+                nowMillis = now,
+                completion = CompletionEvidence(remoteDeletionConfirmed = true),
+            )
+            when (transition) {
+                is TransitionResult.Accepted -> workDao.update(transition.item.toEntity())
+                is TransitionResult.Rejected -> throw IllegalStateException(transition.reason)
+            }
+        }
+        return true
+    }
+
+    private suspend fun processReconcile(leased: WorkItem): Boolean {
+        var item = preconditionsMet(leased) ?: return false
+        val destinationId = item.destinationId
+        if (destinationId == null) {
+            failOwned(item, ErrorCategory.DESTINATION_UNAVAILABLE, detail = "Queued reconciliation is missing destination metadata")
+            return true
+        }
+        item = transitionOwned(item, WorkState.PREPARING) { current ->
+            current.copy(attemptCount = current.attemptCount + 1, progressBytes = 0)
+        }
+        if (destinationDao.getById(destinationId.value) == null) {
+            failOwned(item, ErrorCategory.DESTINATION_UNAVAILABLE, detail = "Reconciliation destination was not found")
+            return true
+        }
+        item = transitionOwned(item, WorkState.VERIFYING)
+        val check = archiveReconciliation.checkRemoteAvailability(destinationId)
+        check.error?.let { error ->
+            failOwned(item, error.category, error.retryAfterSeconds, error.safeDetail)
+            return true
+        }
+        val now = timeProvider.nowMillis()
+        database.withTransaction {
+            val current = workDao.getById(item.id.value)?.toModel() ?: throw LeaseLostException()
+            if (!isLeaseOwnedByWorker(current, now) || current.state != WorkState.VERIFYING) {
+                throw LeaseLostException()
+            }
+            archiveReconciliation.applyRemoteAvailability(destinationId, check, now)
+            val transition = WorkStateMachine.transition(
+                item = current,
+                target = WorkState.COMPLETED,
+                nowMillis = now,
+                completion = CompletionEvidence(reconciliationCompleted = true),
+            )
+            when (transition) {
+                is TransitionResult.Accepted -> workDao.update(transition.item.toEntity())
+                is TransitionResult.Rejected -> throw IllegalStateException(transition.reason)
+            }
+        }
+        return true
     }
 
     private fun isLeaseOwnedByWorker(item: WorkItem, nowMillis: Long): Boolean =

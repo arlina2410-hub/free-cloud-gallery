@@ -47,7 +47,7 @@ thin WorkManager adapter around `BackupOrchestrator`; `:app` is the only composi
 | `UnconfiguredTelegramGateway` in `:app` | Fails closed (AUTH_REQUIRED/UNAVAILABLE) and makes no network calls while OD-01/OD-02 are unresolved | No upload or restore can succeed in the assembled app until an approved adapter is supplied |
 | Original bytes are always streamed; SHA-256 + byte count verified | Preserves originals; detects changed local files, tampered receipts, corrupt downloads and ambiguous uploads | No remote hash verification is claimed unless a gateway advertises it; live API verification remains unproven |
 | Upload confirmation commits remote record + `CONFIRMED` in one transaction from `VERIFYING` | Prevents showing unconfirmed work as backed up if the process dies between remote success and local persistence | Orphan remote items can remain after process death; reconciliation via client token handles the ambiguous outcome |
-| Restore stages download in app cache, verifies size/hash, then inserts MediaStore item with `IS_PENDING=1` and publishes only after a second verification | Prevents partial/corrupted files appearing in the user's gallery | Startup cleanup removes orphaned `fcg-restore-*.part` files from process death while preserving active and unrelated files; low-storage preflight is a snapshot, not a guarantee |
+| Restore stages download in app cache, verifies size/hash, then inserts MediaStore item with `IS_PENDING=1` and publishes only after a second verification | Prevents partial/corrupted files appearing in the user's gallery; on retry after process death between publication and database commit, an exact size/SHA-256 matching same-name published row is adopted via `reuseVerifiedExistingFile` without duplicate bytes or rows | Startup cleanup removes orphaned `fcg-restore-*.part` files from process death while preserving active and unrelated files; low-storage preflight is a snapshot, not a guarantee; pending rows are not adopted; explicit-duplicate crash retry remains a residual cross-store risk |
 | MediaStore identities `mediastore:images:<id>` / `mediastore:video:<id>` and SAF identities `saf:<documentId>` | Stable per-source identity; safe re-indexing; no raw path dependency | MediaStore row IDs can be reused after deletion/recreation by the OS; this is a known residual risk to validate further |
 | Restore target reference format `mediastore:<images|video|downloads>[:relative/path]` | Persistable, validated target with no arbitrary filesystem paths; rejects traversal | Only MediaStore targets supported in P1.1; SAF restore destinations are deferred |
 | Permission mapping treats Android 14+ selected-photos access as `PARTIAL`, never `FULL` | Truthful UX/data contract; partial/denied discovery never marks unseen local items `MISSING` | Full-scan completeness is only claimed when state is `FULL`; partial library coverage is intentionally incomplete |
@@ -61,25 +61,34 @@ thin WorkManager adapter around `BackupOrchestrator`; `:app` is the only composi
 
 - `CONFIRMED` only for `UPLOAD`, and only from `VERIFYING` with evidence
   `remoteAccepted && remoteReferencePersisted && !integrityMismatch`.
-- `COMPLETED` only for `RESTORE`, and only from `VERIFYING` with evidence
-  `localRestorePersisted && !integrityMismatch`.
+- `COMPLETED` only for non-upload work and only from `VERIFYING` with operation-specific,
+  non-mismatch evidence: `RESTORE` requires `localRestorePersisted`; `VERIFY_REMOTE` requires
+  `remoteAvailabilityChecked`; `DELETE_REMOTE` requires `remoteDeletionConfirmed`; `RECONCILE`
+  requires `reconciliationCompleted`. Upload work uses `CONFIRMED` instead, and `COMPLETED` is
+  rejected for uploads.
 - Active states (`PREPARING`, `UPLOADING`, `DOWNLOADING`, `VERIFYING`) are only requeued by
   `LeaseRecovery.recoverIfExpired`; manual cancellation/failure cannot fake progress.
 - Each orchestrator instance uses a unique lease owner id (`fcg-worker-<uuid>`) and every
   orchestrator transition/failure/confirmation checks both worker ownership and an unexpired lease.
 - `QUEUED` and `WAITING_CONSTRAINTS` can record pre-`PREPARING` failures as `FAILED` or
   `RETRY_WAIT` instead of leaving a stuck lease.
-- `VERIFY_REMOTE`, `DELETE_REMOTE` and `RECONCILE` are classified as deferred unsupported queue
-  operations (`WorkQueueSupport.UNSUPPORTED_DEFERRED`); the orchestrator fails a directly persisted
-  unsupported row honestly with `UNSUPPORTED_OR_MISSING_TYPE`. Archive reconstruction,
-  reconciliation and explicit remote delete remain separate services.
+- All five `WorkOperation` kinds (`UPLOAD`, `RESTORE`, `VERIFY_REMOTE`, `DELETE_REMOTE`,
+  `RECONCILE`) are classified `WorkQueueSupport.SUPPORTED`; `BackupQueueRepository` exposes
+  explicit enqueue APIs and `BackupOrchestrator` owns lease-checked handlers for each. Remote
+  verification, explicit deletion and reconciliation update remote status/history only and never
+  delete or alter local media; a remote-delete gateway failure is accepted as completed deletion
+  only when an availability check confirms `MISSING`.
 - Restore preflight validates download-only destination requirements (kind, membership,
   `canDownloadOriginal`, availability) without requiring upload/posting capability.
 - Upload idempotency key = destination + source identity + SHA-256 + size, with an optional explicit
   new-version nonce. Restore idempotency key = remote backup + target location, with an optional
-  explicit duplicate nonce.
+  explicit duplicate nonce. Remote verification key = remote backup + destination and
+  reconciliation key = destination, each allowing an optional deliberate follow-up `requestNonce`
+  whose hash is stored in the key; remote deletion key = remote backup + destination.
 - `WorkItem` validates required fields per operation: uploads need local media, destination and a
-  new remote backup id; restores need remote backup, destination and target location reference.
+  new remote backup id; restores need remote backup, destination and target location reference;
+  remote verification and deletion need remote backup and destination ids; reconciliation needs a
+  destination id.
 - `WorkStateMachine` permits `RETRY_WAIT -> AUTH_REQUIRED` and `RETRY_WAIT -> LOCAL_MISSING`.
 - Hidden local state is independent of backup eligibility/remote state; local deletion/catalogue
   detachment and explicit remote deletion are separate operations.
@@ -120,9 +129,13 @@ Tables:
 - `AndroidLocalContentAccess` streams content URIs without modification, reports `null` for missing
   or revoked sources, stages restores in `cacheDir/fcg_restore_staging`, writes restored files into
   MediaStore with `IS_PENDING=1`, verifies size/SHA-256 while copying, only then clears pending, and
-  deletes pending rows on any failure (including a publish update that affects zero rows). Conflicts
-  return `Conflict` unless explicit duplicate was requested; unique naming uses
-  `RestoreFileNamePolicy.uniqueName`. Startup cleanup removes only direct regular
+  deletes pending rows on any failure (including a publish update that affects zero rows).
+  Conflicts return `Conflict` unless explicit duplicate was requested; unique naming uses
+  `RestoreFileNamePolicy.uniqueName`. When restore orchestration sets `reuseVerifiedExistingFile`,
+  a same-name published row is adopted only after reading its actual bytes and confirming exact
+  expected size/SHA-256; pending rows (`IS_PENDING != 0`) are excluded from name/adoption matching;
+  mismatched bytes still return `Conflict` without modifying the existing row. Explicit duplicate
+  requests always create a uniquely named file. Startup cleanup removes only direct regular
   `fcg_restore_staging/fcg-restore-*.part` files that are not active in this process and never
   follows symlinks or touches user media.
 - Upload orchestration hashes from the stream, rejects changed size/hash, rejects unsupported or
@@ -131,25 +144,35 @@ Tables:
 
 ## 6. Queue, background work and archive reconstruction
 
-- `BackupQueueRepository` persists manual/automatic uploads, restores, deduplication/idempotency,
-  pause/resume, cancel, retry, global queue state, and expired lease recovery.
+- `BackupQueueRepository` persists manual/automatic uploads, restores, remote verification,
+  explicit remote deletion, reconciliation, deduplication/idempotency, pause/resume, cancel, retry,
+  global queue state, and expired lease recovery.
 - `BackupOrchestrator.pump(maxTransfers)` recovers expired leases, takes bounded due items, claims
   leases, rechecks network/charging constraints and gateway auth at runtime, owns all state
   transitions, performs preflight, hash verification, upload with client-token reconciliation on
   ambiguous results, integrity verification, transactional confirmation, staged restore
-  verification and transactional completion. Unexpected failures are recorded redacted; a stale,
-  foreign or expired lease aborts further writes, and stream hashing/transfer loops continue past
-  legal zero-length reads.
-- `BackupQueueRepository.operationSupport` exposes the explicit queue-support classification so
-  callers can distinguish executable upload/restore work from deferred operation kinds.
+  verification and transactional completion. It dispatches all five operations: remote
+  verification updates availability status transactionally; explicit remote deletion deletes only
+  the remote copy and marks `DELETED_REMOTE` with deletion evidence; reconciliation checks all
+  gateway availability outside the transaction then applies statuses and `COMPLETED` evidence in one
+  lease-checked transaction. Unexpected failures are recorded redacted; a stale, foreign or expired
+  lease aborts further writes, and stream hashing/transfer loops continue past legal zero-length
+  reads.
+- `BackupQueueRepository.operationSupport` exposes the explicit queue-support classification; all
+  five defined operation kinds report supported, and future operation kinds must add explicit
+  enqueue/handler/evidence support rather than being silently accepted as executable work.
 - Ambiguous uploads reconcile through `findByClientToken`; if a matching remote item exists it is
   verified and recorded instead of uploaded again. Restore downloads are verified against the
-  confirmed remote record (SHA-256 and byte count where available), then published.
+  confirmed remote record (SHA-256 and byte count where available), then published; a retry after
+  publication-before-database crash adopts an exact-byte verified same-name published file without
+  duplicate rows or byte changes, while mismatches fail closed as conflicts.
 - `ArchiveReconstructionService` scans a destination page by page, persists progress and resumes
   from the saved page token, detects repeated page tokens and persists `FAILED` instead of looping,
   reconstructs Backup Gallery records from FCG markers, preserves cloud-only entries, and
-  reconciles remote availability without deleting local media or records. Reconciliation reports
-  the actual successful check count on mid-run gateway failure and applies no partial mutation.
+  reconciles remote availability without deleting local media or records. Its availability check
+  and mutation application are split so queue reconciliation can perform all checks outside the
+  transaction and commit status updates plus work completion atomically. Reconciliation reports the
+  actual successful check count on mid-run gateway failure and applies no partial mutation.
   `RemoteDeleteService` deletes remote content only when explicitly requested, re-reads current
   status inside the persistence transaction, and marks `DELETED_REMOTE` only after gateway success.
 - `QueuePumpWorker` runs one bounded pump, schedules/cancels the next wakeup, and retries only
@@ -187,3 +210,8 @@ Tables:
   security audit have not started.
 - Physical-device tests, emulator UI tests, performance benchmarks and live Telegram tests were not
   run; no such verification is claimed.
+- Restore retry adoption handles exact-byte published files for ordinary restores; explicit
+  duplicate restores still choose a new unique name on retry, so process death between publication
+  and database commit can leave an extra duplicate. Pending MediaStore rows are not adopted (they
+  are hidden from FCG and may await OS/cache cleanup). These are residual cross-store atomicity
+  limitations, not claims of transactional MediaStore/DB coordination.

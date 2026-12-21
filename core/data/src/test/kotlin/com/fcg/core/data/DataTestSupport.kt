@@ -133,9 +133,18 @@ class FakeLocalContentAccess : LocalContentAccess {
         var present: Boolean = true,
     )
 
+    data class PublishedRestore(
+        val targetLocationRef: String,
+        val displayName: String,
+        val localItem: LocalMediaItem,
+        val targetIdentity: String,
+        val bytes: ByteArray,
+    )
+
     val files = LinkedHashMap<String, LocalFile>()
     val restoredFiles = LinkedHashMap<String, ByteArray>()
     val restoredNames = LinkedHashSet<String>()
+    val publishedRestores = LinkedHashMap<String, PublishedRestore>()
     var availableStorageBytes: Long? = 1_000_000_000L
     var forceWriteConflict: Boolean = false
     var stagingCreated: Int = 0
@@ -200,10 +209,34 @@ class FakeLocalContentAccess : LocalContentAccess {
         if (request.expectedSha256 != null && !request.expectedSha256.equals(sha, ignoreCase = true)) {
             return RestoreWriteResult.Failed(ErrorCategory.INTEGRITY_MISMATCH, "Restored hash mismatch")
         }
-        if (request.explicitDuplicateRequested) {
-            // Explicit duplicate restores may reuse the original display name.
+        val targetRestores = publishedRestores.values.filter {
+            it.targetLocationRef == request.targetLocationRef
         }
-        val chosenName = RestoreFileNamePolicy.uniqueName(request.originalDisplayName, restoredNames)
+        if (!request.explicitDuplicateRequested) {
+            val existingMatches = targetRestores.filter {
+                it.displayName.equals(request.originalDisplayName, ignoreCase = true)
+            }
+            if (existingMatches.isNotEmpty()) {
+                if (request.reuseVerifiedExistingFile) {
+                    val expectedSha = request.expectedSha256?.takeIf { it.length == 64 }
+                    for (candidate in existingMatches) {
+                        val candidateSha = Sha256.hex(candidate.bytes)
+                        if (expectedSha != null &&
+                            candidate.bytes.size.toLong() == request.expectedSizeBytes &&
+                            candidateSha.equals(expectedSha, ignoreCase = true)
+                        ) {
+                            return RestoreWriteResult.Written(
+                                localItem = candidate.localItem,
+                                targetIdentity = candidate.targetIdentity,
+                            )
+                        }
+                    }
+                }
+                return RestoreWriteResult.Conflict(existingDisplayName = existingMatches.first().displayName)
+            }
+        }
+        val existingNames = targetRestores.mapTo(LinkedHashSet()) { it.displayName }
+        val chosenName = RestoreFileNamePolicy.uniqueName(request.originalDisplayName, existingNames)
         restoredNames += chosenName
         val identity = "restored:${request.remoteBackupId.value}:${request.targetLocationRef}:$chosenName"
         val localId = StableIds.localMediaId(LocalSourceKind.OTHER, identity)
@@ -226,8 +259,18 @@ class FakeLocalContentAccess : LocalContentAccess {
             lastIndexedAtMillis = request.nowMillis,
         )
         files[localId.value] = LocalFile(item, bytes)
+        publishedRestores[restoreKey(request.targetLocationRef, chosenName)] = PublishedRestore(
+            targetLocationRef = request.targetLocationRef,
+            displayName = chosenName,
+            localItem = item,
+            targetIdentity = targetIdentity,
+            bytes = bytes,
+        )
         return RestoreWriteResult.Written(item, targetIdentity)
     }
+
+    private fun restoreKey(targetLocationRef: String, displayName: String): String =
+        "$targetLocationRef\u0000${displayName.lowercase()}"
 }
 
 fun openDatabase(name: String? = null): FcgDatabase {
@@ -262,6 +305,7 @@ class HookedTelegramGateway(
     var afterDownloadOriginal: (suspend () -> Unit)? = null
     var beforeDeleteRemote: (suspend () -> Unit)? = null
     var afterDeleteRemote: (suspend () -> Unit)? = null
+    var deleteRemoteAction: (suspend (com.fcg.core.model.RemoteReference) -> GatewayResult<Unit>?)? = null
     var enumerateAction: (suspend (com.fcg.core.model.DestinationId, String?) -> GatewayResult<ArchivePage>?)? = null
     var checkAvailabilityAction: (suspend (com.fcg.core.model.RemoteReference) -> GatewayResult<RemoteAvailabilityStatus>?)? = null
 
@@ -329,7 +373,7 @@ class HookedTelegramGateway(
 
     override suspend fun deleteRemote(reference: com.fcg.core.model.RemoteReference): GatewayResult<Unit> {
         beforeDeleteRemote?.invoke()
-        val result = delegate.deleteRemote(reference)
+        val result = deleteRemoteAction?.invoke(reference) ?: delegate.deleteRemote(reference)
         afterDeleteRemote?.invoke()
         return result
     }

@@ -48,6 +48,13 @@ data class RestoreWriteRequest(
     val explicitDuplicateRequested: Boolean,
     val nowMillis: Long,
     val content: InputStream,
+    /**
+     * When true and a published file with the target name already exists at the resolved target, it
+     * is adopted only if its actual bytes match expectedSizeBytes and expectedSha256. Used by
+     * restore orchestration to recover after process death between MediaStore publication and the
+     * database completion transaction without creating duplicates or modifying existing bytes.
+     */
+    val reuseVerifiedExistingFile: Boolean = false,
 )
 
 sealed interface RestoreWriteResult {

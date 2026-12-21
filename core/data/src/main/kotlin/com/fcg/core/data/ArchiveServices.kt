@@ -13,6 +13,7 @@ import com.fcg.core.model.ArchiveScanId
 import com.fcg.core.model.DestinationId
 import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.RemoteBackupId
+import com.fcg.core.model.RemoteBackupRecord
 import com.fcg.core.model.RemoteBackupStatus
 import com.fcg.core.model.StableIds
 import com.fcg.core.model.TimeProvider
@@ -22,6 +23,18 @@ import com.fcg.core.telegramapi.GatewayResult
 import com.fcg.core.telegramapi.RemoteAvailabilityStatus
 import com.fcg.core.telegramapi.TelegramGateway
 import java.util.UUID
+
+internal data class RemoteAvailabilityCheck(
+    val records: List<RemoteBackupRecord>,
+    val statuses: Map<RemoteBackupId, RemoteAvailabilityStatus>,
+    val checked: Int,
+    val error: GatewayError? = null,
+)
+
+internal data class RemoteAvailabilityApplication(
+    val markedUnavailable: Int,
+    val markedAvailableAgain: Int,
+)
 
 /**
  * Rebuilds the Backup Gallery from FCG markers stored in remote items (fresh-install recovery) and
@@ -184,25 +197,24 @@ class ArchiveReconstructionService(
     }
 
     /**
-     * Checks remote availability for all non-deleted records of a destination. Any gateway failure
-     * aborts before mutating records so partial/uncertain results never mark content unavailable.
-     * External deletion marks records REMOTE_UNAVAILABLE while preserving local files and records.
+     * Performs all gateway availability checks without mutating persisted state. A gateway failure
+     * returns the actual successfully checked count and the error; callers must not apply partial
+     * results.
      */
-    suspend fun reconcileRemoteAvailability(destinationId: DestinationId): ReconciliationOutcome {
-        val records = backupDao.getAll().map { it.toModel() }
-            .filter { it.destinationId == destinationId && it.status != RemoteBackupStatus.DELETED_REMOTE }
+    internal suspend fun checkRemoteAvailability(destinationId: DestinationId): RemoteAvailabilityCheck {
+        val records = loadReconcilableRecords(destinationId)
         if (records.isEmpty()) {
-            return ReconciliationOutcome(checked = 0, markedUnavailable = 0, markedAvailableAgain = 0)
+            return RemoteAvailabilityCheck(records, emptyMap(), 0)
         }
         val statuses = LinkedHashMap<RemoteBackupId, RemoteAvailabilityStatus>()
         var checked = 0
         for (record in records) {
             when (val result = gateway.checkRemoteAvailability(record.remoteReference)) {
                 is GatewayResult.Failure -> {
-                    return ReconciliationOutcome(
+                    return RemoteAvailabilityCheck(
+                        records = records,
+                        statuses = statuses,
                         checked = checked,
-                        markedUnavailable = 0,
-                        markedAvailableAgain = 0,
                         error = result.error,
                     )
                 }
@@ -212,39 +224,80 @@ class ArchiveReconstructionService(
                 }
             }
         }
-        val now = timeProvider.nowMillis()
+        return RemoteAvailabilityCheck(records, statuses, checked)
+    }
+
+    /**
+     * Applies a completed availability check. Callers must run this inside the transaction that
+     * also persists their work-item completion so partial results never commit.
+     */
+    internal suspend fun applyRemoteAvailability(
+        destinationId: DestinationId,
+        check: RemoteAvailabilityCheck,
+        nowMillis: Long,
+    ): RemoteAvailabilityApplication {
+        require(check.error == null) { "Cannot apply an incomplete availability check" }
         var unavailable = 0
         var availableAgain = 0
-        database.withTransaction {
-            for (record in records) {
-                val current = backupDao.getById(record.id.value)?.toModel() ?: continue
-                when (statuses[record.id]) {
-                    RemoteAvailabilityStatus.AVAILABLE -> {
-                        if (current.status == RemoteBackupStatus.REMOTE_UNAVAILABLE) {
-                            backupDao.update(current.markRemoteVerified(now).toEntity())
-                            availableAgain++
-                        } else if (current.status == RemoteBackupStatus.CONFIRMED) {
-                            backupDao.update(current.markRemoteVerified(now).toEntity())
-                        }
+        for (record in check.records) {
+            if (record.destinationId != destinationId) continue
+            val current = backupDao.getById(record.id.value)?.toModel() ?: continue
+            if (current.destinationId != destinationId) continue
+            when (check.statuses[record.id]) {
+                RemoteAvailabilityStatus.AVAILABLE -> {
+                    if (current.status == RemoteBackupStatus.REMOTE_UNAVAILABLE) {
+                        backupDao.update(current.markRemoteVerified(nowMillis).toEntity())
+                        availableAgain++
+                    } else if (current.status == RemoteBackupStatus.CONFIRMED) {
+                        backupDao.update(current.markRemoteVerified(nowMillis).toEntity())
                     }
-                    RemoteAvailabilityStatus.MISSING,
-                    RemoteAvailabilityStatus.ACCESS_DENIED,
-                    -> {
-                        if (current.status == RemoteBackupStatus.CONFIRMED) {
-                            backupDao.update(current.markRemoteUnavailable(now).toEntity())
-                            unavailable++
-                        }
-                    }
-                    RemoteAvailabilityStatus.UNKNOWN,
-                    null,
-                    -> Unit
                 }
+                RemoteAvailabilityStatus.MISSING,
+                RemoteAvailabilityStatus.ACCESS_DENIED,
+                -> {
+                    if (current.status == RemoteBackupStatus.CONFIRMED) {
+                        backupDao.update(current.markRemoteUnavailable(nowMillis).toEntity())
+                        unavailable++
+                    }
+                }
+                RemoteAvailabilityStatus.UNKNOWN,
+                null,
+                -> Unit
             }
         }
-        return ReconciliationOutcome(
-            checked = checked,
+        return RemoteAvailabilityApplication(
             markedUnavailable = unavailable,
             markedAvailableAgain = availableAgain,
+        )
+    }
+
+    private suspend fun loadReconcilableRecords(destinationId: DestinationId) =
+        backupDao.getAll().map { it.toModel() }
+            .filter { it.destinationId == destinationId && it.status != RemoteBackupStatus.DELETED_REMOTE }
+
+    /**
+     * Checks remote availability for all non-deleted records of a destination. Any gateway failure
+     * aborts before mutating records so partial/uncertain results never mark content unavailable.
+     * External deletion marks records REMOTE_UNAVAILABLE while preserving local files and records.
+     */
+    suspend fun reconcileRemoteAvailability(destinationId: DestinationId): ReconciliationOutcome {
+        val check = checkRemoteAvailability(destinationId)
+        if (check.error != null) {
+            return ReconciliationOutcome(
+                checked = check.checked,
+                markedUnavailable = 0,
+                markedAvailableAgain = 0,
+                error = check.error,
+            )
+        }
+        val now = timeProvider.nowMillis()
+        val applied = database.withTransaction {
+            applyRemoteAvailability(destinationId, check, now)
+        }
+        return ReconciliationOutcome(
+            checked = check.checked,
+            markedUnavailable = applied.markedUnavailable,
+            markedAvailableAgain = applied.markedAvailableAgain,
         )
     }
 }

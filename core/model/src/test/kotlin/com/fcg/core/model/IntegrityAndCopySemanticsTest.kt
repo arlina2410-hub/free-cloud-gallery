@@ -313,6 +313,31 @@ class IntegrityAndCopySemanticsTest {
                 explicitDuplicateNonce = "copy-2",
             ),
         ).isNotEqualTo(restoreKey)
+
+        val backupId = RemoteBackupId("rb_1")
+        val deleteKey = IdempotencyKeys.deleteRemote(backupId, dest)
+        assertThat(IdempotencyKeys.deleteRemote(backupId, dest)).isEqualTo(deleteKey)
+        assertThat(IdempotencyKeys.deleteRemote(backupId, otherDest)).isNotEqualTo(deleteKey)
+
+        val verifyKey = IdempotencyKeys.verifyRemote(backupId, dest)
+        assertThat(IdempotencyKeys.verifyRemote(backupId, dest)).isEqualTo(verifyKey)
+        assertThat(IdempotencyKeys.verifyRemote(backupId, otherDest)).isNotEqualTo(verifyKey)
+        assertThat(IdempotencyKeys.verifyRemote(backupId, dest, requestNonce = " ")).isEqualTo(verifyKey)
+        val verifyRequest = IdempotencyKeys.verifyRemote(backupId, dest, requestNonce = "verify-later")
+        assertThat(verifyRequest).isNotEqualTo(verifyKey)
+        assertThat(IdempotencyKeys.verifyRemote(backupId, dest, requestNonce = "verify-later"))
+            .isEqualTo(verifyRequest)
+        assertThat(IdempotencyKeys.verifyRemote(backupId, dest, requestNonce = "another-pass"))
+            .isNotEqualTo(verifyRequest)
+
+        val reconcileKey = IdempotencyKeys.reconcile(dest)
+        assertThat(IdempotencyKeys.reconcile(dest)).isEqualTo(reconcileKey)
+        assertThat(IdempotencyKeys.reconcile(otherDest)).isNotEqualTo(reconcileKey)
+        assertThat(IdempotencyKeys.reconcile(dest, requestNonce = "")).isEqualTo(reconcileKey)
+        val reconcileRequest = IdempotencyKeys.reconcile(dest, requestNonce = "refresh-now")
+        assertThat(reconcileRequest).isNotEqualTo(reconcileKey)
+        assertThat(IdempotencyKeys.reconcile(dest, requestNonce = "refresh-now")).isEqualTo(reconcileRequest)
+        assertThat(IdempotencyKeys.reconcile(dest, requestNonce = "refresh-later")).isNotEqualTo(reconcileRequest)
     }
 
     @Test

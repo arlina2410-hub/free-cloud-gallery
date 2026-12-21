@@ -435,6 +435,162 @@ class MediaAndroidTest {
     }
 
     @Test
+    fun androidContentAccessAdoptsExactPublishedRestoreOnlyWhenAllowed() = runTest {
+        val access = AndroidLocalContentAccess(context)
+        val now = 1_700_000_600_000L
+        val bytes = "verified published restore bytes".toByteArray()
+        val sha = Sha256.hex(bytes)
+        val request = RestoreWriteRequest(
+            remoteBackupId = com.fcg.core.model.RemoteBackupId("rb_reuse"),
+            targetLocationRef = "mediastore:images:Pictures/FCG",
+            originalDisplayName = "holiday.jpg",
+            mimeType = "image/jpeg",
+            expectedSizeBytes = bytes.size.toLong(),
+            expectedSha256 = sha,
+            explicitDuplicateRequested = false,
+            nowMillis = now,
+            content = ByteArrayInputStream(bytes),
+        )
+
+        val existingId = mediaProvider.addRow(
+            collection = "images",
+            displayName = "holiday.jpg",
+            mime = "image/jpeg",
+            size = bytes.size.toLong(),
+            dateModifiedSeconds = 1_700_000_100,
+            dateTakenMillis = null,
+            width = null,
+            height = null,
+            duration = null,
+            bucketId = null,
+            bucketName = null,
+            relativePath = "Pictures/FCG/",
+        )
+        mediaProvider.setRowBytes(existingId, bytes)
+        val existingUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, existingId)
+
+        val defaultConflict = access.writeRestoredFile(request.copy(content = ByteArrayInputStream(bytes)))
+        assertThat(defaultConflict).isInstanceOf(RestoreWriteResult.Conflict::class.java)
+        assertThat(mediaProvider.insertCount).isEqualTo(0)
+
+        Shadows.shadowOf(context.contentResolver).registerInputStream(existingUri, ByteArrayInputStream(bytes))
+        val adopted = access.writeRestoredFile(
+            request.copy(
+                content = ByteArrayInputStream(bytes),
+                reuseVerifiedExistingFile = true,
+            ),
+        )
+        assertThat(adopted).isInstanceOf(RestoreWriteResult.Written::class.java)
+        val adoptedResult = adopted as RestoreWriteResult.Written
+        assertThat(adoptedResult.targetIdentity).isEqualTo(existingUri.toString())
+        assertThat(adoptedResult.localItem.id).isEqualTo(
+            StableIds.localMediaId(LocalSourceKind.MEDIASTORE, MediaStoreIdentity.forRow("images", existingId)),
+        )
+        assertThat(adoptedResult.localItem.sha256).isEqualTo(sha)
+        assertThat(adoptedResult.localItem.sizeBytes).isEqualTo(bytes.size.toLong())
+        assertThat(adoptedResult.localItem.displayName).isEqualTo("holiday.jpg")
+        assertThat(mediaProvider.rowBytes(existingId)).isEqualTo(bytes)
+        assertThat(mediaProvider.insertCount).isEqualTo(0)
+
+        val otherId = mediaProvider.addRow(
+            collection = "images",
+            displayName = "different.jpg",
+            mime = "image/jpeg",
+            size = 5,
+            dateModifiedSeconds = 1_700_000_100,
+            dateTakenMillis = null,
+            width = null,
+            height = null,
+            duration = null,
+            bucketId = null,
+            bucketName = null,
+            relativePath = "Pictures/FCG/",
+        )
+        val otherBytes = "other".toByteArray()
+        mediaProvider.setRowBytes(otherId, otherBytes)
+        val otherUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, otherId)
+        Shadows.shadowOf(context.contentResolver).registerInputStream(otherUri, ByteArrayInputStream(otherBytes))
+        val mismatch = access.writeRestoredFile(
+            request.copy(
+                originalDisplayName = "different.jpg",
+                content = ByteArrayInputStream(bytes),
+                reuseVerifiedExistingFile = true,
+            ),
+        )
+        assertThat(mismatch).isInstanceOf(RestoreWriteResult.Conflict::class.java)
+        assertThat((mismatch as RestoreWriteResult.Conflict).existingDisplayName).isEqualTo("different.jpg")
+        assertThat(mediaProvider.insertCount).isEqualTo(0)
+        assertThat(mediaProvider.rowBytes(otherId)).isEqualTo(otherBytes)
+    }
+
+    @Test
+    fun androidContentAccessIgnoresPendingRestoreRowsAndPreservesExplicitDuplicate() = runTest {
+        val access = AndroidLocalContentAccess(context)
+        val now = 1_700_000_700_000L
+        val bytes = "pending and duplicate bytes".toByteArray()
+        val sha = Sha256.hex(bytes)
+        val request = RestoreWriteRequest(
+            remoteBackupId = com.fcg.core.model.RemoteBackupId("rb_pending"),
+            targetLocationRef = "mediastore:images:Pictures/FCG",
+            originalDisplayName = "holiday.jpg",
+            mimeType = "image/jpeg",
+            expectedSizeBytes = bytes.size.toLong(),
+            expectedSha256 = sha,
+            explicitDuplicateRequested = false,
+            nowMillis = now,
+            content = ByteArrayInputStream(bytes),
+        )
+
+        val pendingId = mediaProvider.addRow(
+            collection = "images",
+            displayName = "holiday.jpg",
+            mime = "image/jpeg",
+            size = bytes.size.toLong(),
+            dateModifiedSeconds = 1_700_000_100,
+            dateTakenMillis = null,
+            width = null,
+            height = null,
+            duration = null,
+            bucketId = null,
+            bucketName = null,
+            relativePath = "Pictures/FCG/",
+            isPending = 1,
+        )
+        mediaProvider.setRowBytes(pendingId, bytes)
+        val pendingUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, pendingId)
+        Shadows.shadowOf(context.contentResolver).registerInputStream(pendingUri, ByteArrayInputStream(bytes))
+        registerWriteCaptureForIds(2L..3L)
+
+        val written = access.writeRestoredFile(
+            request.copy(reuseVerifiedExistingFile = true),
+        )
+        assertThat(written).isInstanceOf(RestoreWriteResult.Written::class.java)
+        val writtenResult = written as RestoreWriteResult.Written
+        assertThat(writtenResult.localItem.displayName).isEqualTo("holiday.jpg")
+        assertThat(writtenResult.targetIdentity).isNotEqualTo(pendingUri.toString())
+        assertThat(mediaProvider.rowValue(pendingId, MediaStore.MediaColumns.IS_PENDING)).isEqualTo(1)
+        val publishedId = ContentUris.parseId(Uri.parse(writtenResult.targetIdentity))
+        assertThat(mediaProvider.rowValue(publishedId, MediaStore.MediaColumns.IS_PENDING)).isEqualTo(0)
+        assertThat(mediaProvider.rowBytes(publishedId)).isEqualTo(bytes)
+        assertThat(mediaProvider.insertCount).isEqualTo(1)
+
+        val publishedUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, publishedId)
+        Shadows.shadowOf(context.contentResolver).registerInputStream(publishedUri, ByteArrayInputStream(bytes))
+        val explicitDuplicate = access.writeRestoredFile(
+            request.copy(
+                explicitDuplicateRequested = true,
+                reuseVerifiedExistingFile = true,
+                content = ByteArrayInputStream(bytes),
+            ),
+        )
+        assertThat(explicitDuplicate).isInstanceOf(RestoreWriteResult.Written::class.java)
+        val duplicateResult = explicitDuplicate as RestoreWriteResult.Written
+        assertThat(duplicateResult.localItem.displayName).isEqualTo("holiday (2).jpg")
+        assertThat(duplicateResult.targetIdentity).isNotEqualTo(publishedUri.toString())
+        assertThat(mediaProvider.insertCount).isEqualTo(2)
+    }
+
+    @Test
     fun startupStagingCleanupRemovesOnlyOrphanedOwnedPartFiles() = runTest {
         val access = AndroidLocalContentAccess(context)
         val stagingDir = File(context.cacheDir, AndroidLocalContentAccess.STAGING_DIR_NAME).apply { mkdirs() }
@@ -525,6 +681,8 @@ class MediaAndroidTest {
         private var nextId = 1L
         var queryCount = 0
             private set
+        var insertCount = 0
+            private set
         var deleteCount = 0
             private set
         var failNextPublishUpdate: Boolean = false
@@ -543,6 +701,8 @@ class MediaAndroidTest {
             duration: Long?,
             bucketId: String?,
             bucketName: String?,
+            relativePath: String = "DCIM/Camera/",
+            isPending: Int = 0,
         ): Long {
             val id = nextId++
             val values = mutableMapOf<String, Any?>(
@@ -557,8 +717,8 @@ class MediaAndroidTest {
                 MediaStore.MediaColumns.DURATION to duration,
                 MediaStore.MediaColumns.BUCKET_ID to bucketId,
                 MediaStore.MediaColumns.BUCKET_DISPLAY_NAME to bucketName,
-                MediaStore.MediaColumns.RELATIVE_PATH to "DCIM/Camera/",
-                MediaStore.MediaColumns.IS_PENDING to 0,
+                MediaStore.MediaColumns.RELATIVE_PATH to relativePath,
+                MediaStore.MediaColumns.IS_PENDING to isPending,
             )
             rows[id] = Row(id, collection, values, File(backingDir, "row-$id.bin").apply { writeBytes(ByteArray(0)) })
             return id
@@ -613,6 +773,7 @@ class MediaAndroidTest {
         override fun getType(uri: Uri): String? = null
 
         override fun insert(uri: Uri, values: ContentValues?): Uri? {
+            insertCount++
             val segments = uri.pathSegments
             val collection = segments.firstOrNull { it == "images" || it == "video" || it == "downloads" || it == "file" }
                 ?: "images"

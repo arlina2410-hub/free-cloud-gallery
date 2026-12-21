@@ -33,6 +33,30 @@ class WorkStateMachineTest {
         restoreTargetLocationRef = "mediastore:images",
     )
 
+    private fun remoteWork(
+        operation: WorkOperation,
+        state: WorkState = WorkState.QUEUED,
+    ): WorkItem {
+        require(operation in setOf(WorkOperation.VERIFY_REMOTE, WorkOperation.DELETE_REMOTE, WorkOperation.RECONCILE))
+        val provenance = when (operation) {
+            WorkOperation.VERIFY_REMOTE -> WorkProvenance.VERIFY
+            WorkOperation.DELETE_REMOTE -> WorkProvenance.DELETE
+            WorkOperation.RECONCILE -> WorkProvenance.RECONCILE
+            else -> error("Unexpected operation")
+        }
+        return WorkItem(
+            id = WorkItemId("work-${operation.name.lowercase()}"),
+            operation = operation,
+            provenance = provenance,
+            remoteBackupId = if (operation == WorkOperation.RECONCILE) null else RemoteBackupId("backup-1"),
+            destinationId = DestinationId("dest-1"),
+            state = state,
+            idempotencyKey = "key-${operation.name.lowercase()}",
+            createdAtMillis = now,
+            updatedAtMillis = now,
+        )
+    }
+
     @Test
     fun uploadHappyPathReachesConfirmedOnlyFromVerifyingWithEvidence() {
         var item = uploadWork()
@@ -239,19 +263,177 @@ class WorkStateMachineTest {
     }
 
     @Test
-    fun queueSupportClassifiesUploadRestoreAndDeferredOperations() {
-        assertThat(WorkOperation.UPLOAD.queueSupport).isEqualTo(WorkQueueSupport.SUPPORTED)
-        assertThat(WorkOperation.RESTORE.queueSupport).isEqualTo(WorkQueueSupport.SUPPORTED)
-        assertThat(WorkOperation.UPLOAD.isQueueExecutable).isTrue()
-        assertThat(WorkOperation.RESTORE.isQueueExecutable).isTrue()
+    fun queueSupportClassifiesAllImplementedQueueOperationsAsSupported() {
+        val operations = WorkOperation.entries
+        assertThat(operations).hasSize(5)
+        for (operation in operations) {
+            assertThat(operation.queueSupport).isEqualTo(WorkQueueSupport.SUPPORTED)
+            assertThat(operation.isQueueExecutable).isTrue()
+        }
+    }
+
+    @Test
+    fun remoteVerificationCompletesOnlyFromVerifyingWithAvailabilityEvidence() {
+        var item = remoteWork(WorkOperation.VERIFY_REMOTE)
+        item = accept(WorkStateMachine.transition(item, WorkState.PREPARING, now))!!
+        item = accept(WorkStateMachine.transition(item, WorkState.VERIFYING, now))!!
+
+        assertThat(WorkStateMachine.transition(item, WorkState.COMPLETED, now))
+            .isInstanceOf(TransitionResult.Rejected::class.java)
+        assertThat(
+            WorkStateMachine.transition(
+                item,
+                WorkState.COMPLETED,
+                now,
+                completion = CompletionEvidence(remoteDeletionConfirmed = true),
+            ),
+        ).isInstanceOf(TransitionResult.Rejected::class.java)
+        assertThat(
+            WorkStateMachine.transition(
+                item,
+                WorkState.COMPLETED,
+                now,
+                completion = CompletionEvidence(
+                    remoteAvailabilityChecked = true,
+                    integrityMismatch = true,
+                ),
+            ),
+        ).isInstanceOf(TransitionResult.Rejected::class.java)
+        val completed = accept(
+            WorkStateMachine.transition(
+                item,
+                WorkState.COMPLETED,
+                now,
+                completion = CompletionEvidence(remoteAvailabilityChecked = true),
+            ),
+        )!!
+        assertThat(completed.state).isEqualTo(WorkState.COMPLETED)
+        assertThat(completed.completedAtMillis).isEqualTo(now)
+        assertThat(completed.leaseOwner).isNull()
+    }
+
+    @Test
+    fun remoteDeletionCompletesOnlyFromVerifyingWithDeletionEvidence() {
+        var item = remoteWork(WorkOperation.DELETE_REMOTE, WorkState.QUEUED)
+        item = accept(WorkStateMachine.transition(item, WorkState.PREPARING, now))!!
+        item = accept(WorkStateMachine.transition(item, WorkState.VERIFYING, now))!!
+
+        assertThat(WorkStateMachine.transition(item, WorkState.COMPLETED, now))
+            .isInstanceOf(TransitionResult.Rejected::class.java)
+        assertThat(
+            WorkStateMachine.transition(
+                item,
+                WorkState.COMPLETED,
+                now,
+                completion = CompletionEvidence(remoteAvailabilityChecked = true),
+            ),
+        ).isInstanceOf(TransitionResult.Rejected::class.java)
+        assertThat(
+            WorkStateMachine.transition(
+                item,
+                WorkState.COMPLETED,
+                now,
+                completion = CompletionEvidence(remoteDeletionConfirmed = true, integrityMismatch = true),
+            ),
+        ).isInstanceOf(TransitionResult.Rejected::class.java)
+        val completed = accept(
+            WorkStateMachine.transition(
+                item,
+                WorkState.COMPLETED,
+                now,
+                completion = CompletionEvidence(remoteDeletionConfirmed = true),
+            ),
+        )!!
+        assertThat(completed.state).isEqualTo(WorkState.COMPLETED)
+        assertThat(completed.completedAtMillis).isEqualTo(now)
+    }
+
+    @Test
+    fun reconciliationCompletesOnlyFromVerifyingWithReconciliationEvidence() {
+        var item = remoteWork(WorkOperation.RECONCILE)
+        item = accept(WorkStateMachine.transition(item, WorkState.PREPARING, now))!!
+        item = accept(WorkStateMachine.transition(item, WorkState.VERIFYING, now))!!
+
+        assertThat(WorkStateMachine.transition(item, WorkState.COMPLETED, now))
+            .isInstanceOf(TransitionResult.Rejected::class.java)
+        assertThat(
+            WorkStateMachine.transition(
+                item,
+                WorkState.COMPLETED,
+                now,
+                completion = CompletionEvidence(remoteAvailabilityChecked = true),
+            ),
+        ).isInstanceOf(TransitionResult.Rejected::class.java)
+        val completed = accept(
+            WorkStateMachine.transition(
+                item,
+                WorkState.COMPLETED,
+                now,
+                completion = CompletionEvidence(reconciliationCompleted = true),
+            ),
+        )!!
+        assertThat(completed.state).isEqualTo(WorkState.COMPLETED)
+        assertThat(completed.completedAtMillis).isEqualTo(now)
+    }
+
+    @Test
+    fun remoteOperationsCannotCompleteBeforeVerifyingOrBeConfirmed() {
         for (operation in listOf(
             WorkOperation.VERIFY_REMOTE,
             WorkOperation.DELETE_REMOTE,
             WorkOperation.RECONCILE,
         )) {
-            assertThat(operation.queueSupport).isEqualTo(WorkQueueSupport.UNSUPPORTED_DEFERRED)
-            assertThat(operation.isQueueExecutable).isFalse()
+            val evidence = when (operation) {
+                WorkOperation.VERIFY_REMOTE -> CompletionEvidence(remoteAvailabilityChecked = true)
+                WorkOperation.DELETE_REMOTE -> CompletionEvidence(remoteDeletionConfirmed = true)
+                else -> CompletionEvidence(reconciliationCompleted = true)
+            }
+            assertThat(
+                WorkStateMachine.transition(
+                    remoteWork(operation, WorkState.PREPARING),
+                    WorkState.COMPLETED,
+                    now,
+                    completion = evidence,
+                ),
+            ).isInstanceOf(TransitionResult.Rejected::class.java)
+            assertThat(
+                WorkStateMachine.transition(
+                    remoteWork(operation, WorkState.VERIFYING),
+                    WorkState.CONFIRMED,
+                    now,
+                    completion = CompletionEvidence(remoteAccepted = true, remoteReferencePersisted = true),
+                ),
+            ).isInstanceOf(TransitionResult.Rejected::class.java)
         }
+    }
+
+    @Test
+    fun remoteOperationWorkItemsRequireTheirOperationMetadata() {
+        fun item(
+            operation: WorkOperation,
+            remoteBackupId: RemoteBackupId? = RemoteBackupId("backup-1"),
+            destinationId: DestinationId? = DestinationId("dest-1"),
+        ) = WorkItem(
+            id = WorkItemId("work-validation"),
+            operation = operation,
+            provenance = WorkProvenance.VERIFY,
+            remoteBackupId = remoteBackupId,
+            destinationId = destinationId,
+            idempotencyKey = "validation-key",
+            createdAtMillis = now,
+            updatedAtMillis = now,
+        )
+
+        for (operation in listOf(WorkOperation.VERIFY_REMOTE, WorkOperation.DELETE_REMOTE)) {
+            assertThat(runCatching { item(operation, remoteBackupId = null) }.isFailure).isTrue()
+            assertThat(runCatching { item(operation, destinationId = null) }.isFailure).isTrue()
+            assertThat(runCatching { item(operation) }.isFailure).isFalse()
+        }
+        assertThat(runCatching { item(WorkOperation.RECONCILE, destinationId = null) }.isFailure).isTrue()
+        assertThat(runCatching { item(WorkOperation.RECONCILE, remoteBackupId = null) }.isFailure).isFalse()
+        assertThat(runCatching { remoteWork(WorkOperation.RECONCILE, WorkState.COMPLETED) }.isFailure).isFalse()
+        assertThat(runCatching { remoteWork(WorkOperation.VERIFY_REMOTE, WorkState.CONFIRMED) }.isFailure).isTrue()
+        assertThat(runCatching { uploadWork(WorkState.COMPLETED) }.isFailure).isTrue()
     }
 
     @Test
