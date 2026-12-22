@@ -14,7 +14,11 @@ import com.fcg.core.data.RemoteBackupRepository
 import com.fcg.core.data.RemoteDeleteService
 import com.fcg.core.data.RestoreHistoryRepository
 import com.fcg.core.database.FcgDatabase
+import com.fcg.app.platform.AndroidShareService
+import com.fcg.app.platform.LocalDeleteCoordinator
+import com.fcg.app.platform.UiPreferences
 import com.fcg.core.media.AndroidLocalContentAccess
+import com.fcg.core.media.AndroidLocalDeleteService
 import com.fcg.core.media.AndroidMediaPermissionInspector
 import com.fcg.core.media.MediaStoreLocalMediaSource
 import com.fcg.core.model.DeviceConditions
@@ -133,6 +137,17 @@ class AppContainer(context: Context) {
         provider = localAuthProvider,
         timeProvider = timeProvider,
     )
+
+    val uiPreferences = UiPreferences(appContext)
+
+    val localDeleteService = AndroidLocalDeleteService(appContext)
+
+    val localDeleteCoordinator = LocalDeleteCoordinator(
+        repository = localMediaRepository,
+        deleteService = localDeleteService,
+    )
+
+    val shareService = AndroidShareService(appContext)
 
     /**
      * Lazy because WorkManager initialization reads FcgApplication.workManagerConfiguration, which
