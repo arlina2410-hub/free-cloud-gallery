@@ -622,7 +622,9 @@ class GalleryViewModel(
                 }
             }
             MediaCategory.PHOTO -> {
-                val photos = state.entries.filter { it.item.category == MediaCategory.PHOTO }
+                val photos = state.entries.filter {
+                    it.item.category == MediaCategory.PHOTO && it.isAccessible
+                }
                 _state.update {
                     it.copy(
                         viewer = ViewerState(entries = photos, currentId = id),

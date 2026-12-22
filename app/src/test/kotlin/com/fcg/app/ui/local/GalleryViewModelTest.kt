@@ -243,7 +243,7 @@ class GalleryViewModelTest {
         assertThat(vm.state.value.hasMore).isTrue()
 
         vm.loadNextPage()
-        vm.awaitLoaded(70)
+        vm.awaitLoaded(71)
         awaitCondition { vm.state.value.totalCount == 71 && !vm.state.value.hasMore }
         assertThat(vm.state.value.entries.last().item.id.value).isEqualTo("lm_unknown_special")
 
@@ -314,7 +314,11 @@ class GalleryViewModelTest {
         assertThat(vm.state.value.entries.single().item.id.value).isEqualTo("lm_hidden")
 
         vm.exitHiddenMode()
-        awaitCondition { !vm.state.value.isHiddenMode && vm.state.value.filters.category == MediaCategory.PHOTO }
+        awaitCondition {
+            !vm.state.value.isHiddenMode &&
+                vm.state.value.filters.category == MediaCategory.PHOTO &&
+                vm.state.value.entries.size == 1
+        }
         assertThat(vm.state.value.entries.map { it.item.id.value }).containsExactly("lm_visible_photo")
         vm.clearFilters()
         awaitCondition { vm.state.value.totalCount == 2 }
@@ -518,7 +522,12 @@ class GalleryViewModelTest {
         val vm = createViewModel()
         lastStateDescription = { "failed=${vm.state.value.discovery.failed} scanning=${vm.state.value.discovery.isScanning}" }
         vm.onResume { false }
-        awaitCondition { vm.state.value.discovery.failed && !vm.state.value.discovery.isScanning }
+        awaitCondition {
+            vm.state.value.discovery.failed &&
+                !vm.state.value.discovery.isScanning &&
+                vm.state.value.isLoadedOnce &&
+                !vm.state.value.isLoading
+        }
         assertThat(vm.state.value.discovery.failed).isTrue()
         assertThat(vm.state.value.isLoadedOnce).isTrue()
 

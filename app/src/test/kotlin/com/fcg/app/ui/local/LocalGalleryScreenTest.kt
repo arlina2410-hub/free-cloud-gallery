@@ -151,6 +151,6 @@ class LocalGalleryScreenTest {
             ),
         )
         rule.onNodeWithText("You allowed access to selected photos and videos only.").assertExists()
-        assertThat(rule.onAllNodesWithText("Not backed up").fetchSemanticsNodes()).isNotEmpty()
+        assertThat(rule.onAllNodesWithText("Local only").fetchSemanticsNodes()).isNotEmpty()
     }
 }

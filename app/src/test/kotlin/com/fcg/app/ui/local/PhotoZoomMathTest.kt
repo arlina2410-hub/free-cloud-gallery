@@ -31,8 +31,9 @@ class PhotoZoomMathTest {
     fun doubleTapZoomsTowardTapAndSecondDoubleTapResets() {
         val (scale, offset) = PhotoZoomMath.doubleTap(1f, 1000f, 2000f, Offset(750f, 1250f))
         assertThat(scale).isEqualTo(PhotoZoomMath.DOUBLE_TAP_SCALE)
-        assertThat(offset.x).isGreaterThan(0f)
-        assertThat(offset.y).isGreaterThan(0f)
+        // Tap point is bottom-right of center; zooming around it translates the image up-left.
+        assertThat(offset.x).isLessThan(0f)
+        assertThat(offset.y).isLessThan(0f)
 
         val (resetScale, resetOffset) = PhotoZoomMath.doubleTap(scale, 1000f, 2000f, Offset(750f, 1250f))
         assertThat(resetScale).isEqualTo(1f)

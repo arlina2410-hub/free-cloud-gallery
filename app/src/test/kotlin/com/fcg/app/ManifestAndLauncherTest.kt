@@ -55,7 +55,6 @@ class ManifestAndLauncherTest {
         )
         val permissions = info.requestedPermissions.orEmpty().toSet()
         assertThat(permissions).containsAtLeast(
-            Manifest.permission.READ_EXTERNAL_STORAGE,
             Manifest.permission.READ_MEDIA_IMAGES,
             Manifest.permission.READ_MEDIA_VIDEO,
             Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
@@ -71,5 +70,24 @@ class ManifestAndLauncherTest {
         val app = context.applicationInfo
         assertThat(app.flags and ApplicationInfo.FLAG_ALLOW_BACKUP).isEqualTo(0)
         assertThat(app.flags and ApplicationInfo.FLAG_USES_CLEARTEXT_TRAFFIC).isEqualTo(0)
+    }
+
+    @Test
+    @Config(sdk = [31])
+    fun legacyApiMediaPermissionIsScopedToAndroid12AndBelow() {
+        @Suppress("DEPRECATION")
+        val info = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS,
+        )
+        val permissions = info.requestedPermissions.orEmpty().toSet()
+        assertThat(permissions).containsAtLeast(
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.INTERNET,
+            Manifest.permission.ACCESS_NETWORK_STATE,
+        )
+        assertThat(permissions).doesNotContain(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        assertThat(permissions).doesNotContain(Manifest.permission.MANAGE_EXTERNAL_STORAGE)
+        assertThat(permissions).doesNotContain(Manifest.permission.ACCESS_MEDIA_LOCATION)
     }
 }

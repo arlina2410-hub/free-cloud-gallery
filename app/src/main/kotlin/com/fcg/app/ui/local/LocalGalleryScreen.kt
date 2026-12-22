@@ -741,8 +741,9 @@ private fun BannersColumn(
     horizontal: androidx.compose.ui.unit.Dp,
 ) {
     val colors = FcgTheme.colors
-    val hasHiddenBanner = state.isHiddenMode
-    val hasPartialBanner = state.permissionStatus == PermissionUiStatus.PARTIAL
+    val hasHiddenBanner = state.isHiddenMode && state.entries.isNotEmpty()
+    val hasPartialBanner = state.permissionStatus == PermissionUiStatus.PARTIAL &&
+        state.entries.isNotEmpty()
     val hasDeniedBanner = state.isDeniedStatus && state.entries.isNotEmpty()
     val hasFailedBanner = state.discovery.failed && state.entries.isNotEmpty()
     val hasFailureCountBanner = !state.discovery.failed &&

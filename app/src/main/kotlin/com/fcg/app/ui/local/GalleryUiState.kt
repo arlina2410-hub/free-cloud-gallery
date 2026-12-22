@@ -112,7 +112,6 @@ object GalleryPlaceholderPolicy {
         if (visibility == LocalMediaVisibility.HIDDEN) {
             return if (isLoading) GalleryPlaceholder.Loading else GalleryPlaceholder.HiddenEmpty
         }
-        if (isLoading) return GalleryPlaceholder.Loading
         when (permissionStatus) {
             PermissionUiStatus.DENIED_INITIAL,
             PermissionUiStatus.DENIED_REQUESTABLE,
@@ -120,10 +119,11 @@ object GalleryPlaceholderPolicy {
             PermissionUiStatus.UNKNOWN,
             -> return GalleryPlaceholder.PermissionRequired(permissionStatus)
             PermissionUiStatus.PARTIAL -> {
-                return if (isScanning) GalleryPlaceholder.Loading else GalleryPlaceholder.PartialEmpty
+                return if (isLoading || isScanning) GalleryPlaceholder.Loading else GalleryPlaceholder.PartialEmpty
             }
             PermissionUiStatus.FULL -> Unit
         }
+        if (isLoading) return GalleryPlaceholder.Loading
         if (discoveryFailed) return GalleryPlaceholder.ScanFailed(discoveryFailures)
         if (isScanning) return GalleryPlaceholder.Loading
         if (discoveryFailures > 0) return GalleryPlaceholder.ScanFailed(discoveryFailures)
