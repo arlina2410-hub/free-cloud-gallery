@@ -1,0 +1,536 @@
+package com.fcg.core.telegramtdlib
+
+import com.fcg.core.model.DestinationKind
+import com.fcg.core.model.ErrorCategory
+import com.fcg.core.model.RemoteReference
+import com.fcg.core.model.Sha256
+import com.fcg.core.telegramapi.AuthFlowState
+import com.fcg.core.telegramapi.ContentStreamProvider
+import com.fcg.core.telegramapi.GatewayResult
+import com.fcg.core.telegramapi.RemoteAvailabilityStatus
+import com.fcg.core.telegramapi.RemoteUploadRequest
+import kotlinx.coroutines.runBlocking
+import org.drinkless.tdlib.TdApi
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+
+class TdlibTelegramGatewayTest {
+    private val harness = TdlibTestHarness()
+    private val backend = TdlibReadyBackend()
+
+    init {
+        harness.factory.responder = backend::handle
+    }
+
+    @After
+    fun tearDown() {
+        harness.cleanup()
+    }
+
+    private fun <T> GatewayResult<T>.success(): T {
+        assertTrue("expected success but was $this", this is GatewayResult.Success)
+        return (this as GatewayResult.Success).value
+    }
+
+    private fun <T> GatewayResult<T>.failure(): com.fcg.core.telegramapi.GatewayError {
+        assertTrue("expected failure but was $this", this is GatewayResult.Failure)
+        return (this as GatewayResult.Failure).error
+    }
+
+    @Test
+    fun `lists only Saved Messages and private channels`() = runBlocking {
+        val destinations = harness.gateway.listDestinations().success()
+        assertEquals(2, destinations.size)
+        val saved = destinations.single { it.kind == DestinationKind.SAVED_MESSAGES }
+        val channel = destinations.single { it.kind == DestinationKind.PRIVATE_CHANNEL }
+        assertEquals(TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID), saved.id)
+        assertEquals(TdlibTestData.destinationId(TdlibTestData.CHANNEL_ID), channel.id)
+        assertEquals("Private Backups", channel.displayName)
+        assertTrue(saved.membershipConfirmed)
+        assertTrue(saved.canPost)
+        assertTrue(channel.membershipConfirmed)
+        assertTrue(channel.canPost)
+        assertTrue(channel.canReadHistory)
+        assertEquals(4_000L * 1024L * 1024L, saved.capabilities.maxUploadBytes)
+        assertEquals(4_000L * 1024L * 1024L, channel.capabilities.maxDownloadBytes)
+        assertFalse(saved.capabilities.canVerifyRemoteSha256)
+        assertTrue(destinations.none { it.remotePeerId == TdlibTestData.PUBLIC_CHANNEL_ID.toString() })
+    }
+
+    @Test
+    fun `verifyDestination returns the same stable identity or fails closed`() = runBlocking {
+        val saved = harness.gateway.listDestinations().success()
+            .single { it.kind == DestinationKind.SAVED_MESSAGES }
+        val verified = harness.gateway.verifyDestination(saved.id).success()
+        assertEquals(saved.id, verified.id)
+        assertEquals(saved.remotePeerId, verified.remotePeerId)
+
+        val missing = harness.gateway.verifyDestination(
+            com.fcg.core.model.DestinationId("dst_unknown"),
+        ).failure()
+        assertEquals(ErrorCategory.DESTINATION_UNAVAILABLE, missing.category)
+    }
+
+    @Test
+    fun `uploads the original bytes as a document and confirms only after remote success`() = runBlocking {
+        val bytes = "hello".toByteArray()
+        val sha = Sha256.hex(bytes)
+        val marker = TdlibTestData.marker(sha256 = sha)
+        val token = "fcg-upload-test-token"
+        val destination = harness.gateway.listDestinations().success()
+            .single { it.kind == DestinationKind.SAVED_MESSAGES }
+
+        harness.factory.responder = { function ->
+            if (function is TdApi.SendMessage) {
+                val content = function.inputMessageContent as TdApi.InputMessageDocument
+                val caption = content.caption.text
+                val temporary = TdlibTestData.documentMessage(
+                    111,
+                    TdlibTestData.SELF_CHAT_ID,
+                    caption,
+                    sizeBytes = bytes.size.toLong(),
+                )
+                val confirmed = TdlibTestData.documentMessage(
+                    222,
+                    TdlibTestData.SELF_CHAT_ID,
+                    caption,
+                    sizeBytes = bytes.size.toLong(),
+                )
+                harness.client.emit(TdApi.UpdateMessageSendSucceeded(confirmed, 111))
+                temporary
+            } else {
+                backend.handle(function)
+            }
+        }
+
+        val request = RemoteUploadRequest(
+            destinationId = destination.id,
+            destinationPeerId = destination.remotePeerId,
+            clientToken = token,
+            marker = marker,
+            originalDisplayName = "photo.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = bytes.size.toLong(),
+            sha256 = sha,
+            content = ContentStreamProvider { ByteArrayInputStream(bytes) },
+        )
+        val progress = mutableListOf<Long>()
+        val receipt = harness.gateway.uploadOriginal(request) { progress += it }.success()
+        assertEquals("222", receipt.reference.remoteMessageId)
+        assertEquals(destination.remotePeerId, receipt.reference.remotePeerId)
+        assertEquals(destination.id, receipt.reference.destinationId)
+        assertEquals(bytes.size.toLong(), receipt.reference.remoteFileSizeBytes)
+        assertEquals(marker, receipt.storedMarker)
+        assertEquals(bytes.size.toLong(), receipt.remoteMetadata?.sizeBytes)
+        assertEquals(bytes.size.toLong(), progress.last())
+
+        val sent = harness.client.sent<TdApi.SendMessage>().single()
+        val caption = (sent.inputMessageContent as TdApi.InputMessageDocument).caption.text
+        assertTrue(caption.startsWith(marker))
+        assertTrue(TdlibCaption.containsExactToken(caption, token))
+        assertTrue(harness.storage.stagingDirectory.listFiles().isNullOrEmpty())
+    }
+
+    @Test
+    fun `rate-limited send is reported as retryable and never confirmed`() = runBlocking {
+        val bytes = "hello".toByteArray()
+        val sha = Sha256.hex(bytes)
+        val marker = TdlibTestData.marker(sha256 = sha)
+        val destination = harness.gateway.listDestinations().success()
+            .single { it.kind == DestinationKind.SAVED_MESSAGES }
+
+        harness.factory.responder = { function ->
+            if (function is TdApi.SendMessage) {
+                val caption = (function.inputMessageContent as TdApi.InputMessageDocument).caption.text
+                val temporary = TdlibTestData.documentMessage(
+                    111,
+                    TdlibTestData.SELF_CHAT_ID,
+                    caption,
+                    sizeBytes = bytes.size.toLong(),
+                )
+                val error = TdApi.Error(429, "FLOOD_WAIT_30")
+                val failed = TdlibTestData.documentMessage(
+                    111,
+                    TdlibTestData.SELF_CHAT_ID,
+                    caption,
+                    sizeBytes = bytes.size.toLong(),
+                ).apply {
+                    sendingState = TdApi.MessageSendingStateFailed(error, true, false, false, false, 0, 30.0)
+                }
+                harness.client.emit(TdApi.UpdateMessageSendFailed(failed, 111, error))
+                temporary
+            } else {
+                backend.handle(function)
+            }
+        }
+
+        val failure = harness.gateway.uploadOriginal(
+            RemoteUploadRequest(
+                destination.id,
+                destination.remotePeerId,
+                "fcg-upload-rate-limited",
+                marker,
+                "photo.jpg",
+                "image/jpeg",
+                bytes.size.toLong(),
+                sha,
+                ContentStreamProvider { ByteArrayInputStream(bytes) },
+            ),
+        ).failure()
+        assertEquals(ErrorCategory.REMOTE_RATE_LIMIT, failure.category)
+        assertEquals(30L, failure.retryAfterSeconds)
+        assertTrue(harness.storage.stagingDirectory.listFiles().isNullOrEmpty())
+    }
+
+    @Test
+    fun `a remote size mismatch is an integrity failure`() = runBlocking {
+        val bytes = "hello".toByteArray()
+        val sha = Sha256.hex(bytes)
+        val marker = TdlibTestData.marker(sha256 = sha)
+        val destination = harness.gateway.listDestinations().success()
+            .single { it.kind == DestinationKind.SAVED_MESSAGES }
+
+        harness.factory.responder = { function ->
+            if (function is TdApi.SendMessage) {
+                val caption = (function.inputMessageContent as TdApi.InputMessageDocument).caption.text
+                val temporary = TdlibTestData.documentMessage(111, TdlibTestData.SELF_CHAT_ID, caption)
+                val confirmed = TdlibTestData.documentMessage(
+                    222,
+                    TdlibTestData.SELF_CHAT_ID,
+                    caption,
+                    sizeBytes = bytes.size.toLong() - 1,
+                )
+                harness.client.emit(TdApi.UpdateMessageSendSucceeded(confirmed, 111))
+                temporary
+            } else {
+                backend.handle(function)
+            }
+        }
+
+        val failure = harness.gateway.uploadOriginal(
+            RemoteUploadRequest(
+                destination.id,
+                destination.remotePeerId,
+                "fcg-upload-size-mismatch",
+                marker,
+                "photo.jpg",
+                "image/jpeg",
+                bytes.size.toLong(),
+                sha,
+                ContentStreamProvider { ByteArrayInputStream(bytes) },
+            ),
+        ).failure()
+        assertEquals(ErrorCategory.INTEGRITY_MISMATCH, failure.category)
+    }
+
+    @Test
+    fun `reconciliation finds only the exact client token`() = runBlocking {
+        val marker = TdlibTestData.marker()
+        val token = "fcg-upload-reconcile-token"
+        val caption = requireNotNull(TdlibCaption.build(marker, token))
+        backend.searchMessages = arrayOf(
+            TdlibTestData.documentMessage(300, TdlibTestData.SELF_CHAT_ID, caption),
+        )
+        val destination = harness.gateway.listDestinations().success()
+            .single { it.kind == DestinationKind.SAVED_MESSAGES }
+
+        val found = harness.gateway.findByClientToken(
+            destination.id,
+            destination.remotePeerId,
+            token,
+        ).success()
+        assertNotNull(found)
+        assertEquals("300", found!!.reference.remoteMessageId)
+        assertEquals(marker, found.storedMarker)
+
+        val notFound = harness.gateway.findByClientToken(
+            destination.id,
+            destination.remotePeerId,
+            "fcg-upload-different-token",
+        ).success()
+        assertNull(notFound)
+    }
+
+    @Test
+    fun `reconciliation falls back to exact bounded history scan when search misses`() = runBlocking {
+        val marker = TdlibTestData.marker()
+        val token = "fcg-upload-history-fallback-token"
+        val caption = requireNotNull(TdlibCaption.build(marker, token))
+        backend.searchMessages = emptyArray()
+        backend.history = arrayOf(
+            TdlibTestData.documentMessage(301, TdlibTestData.SELF_CHAT_ID, caption),
+        )
+        val destination = harness.gateway.listDestinations().success()
+            .single { it.kind == DestinationKind.SAVED_MESSAGES }
+
+        val found = harness.gateway.findByClientToken(
+            destination.id,
+            destination.remotePeerId,
+            token,
+        ).success()
+        assertNotNull(found)
+        assertEquals("301", found!!.reference.remoteMessageId)
+        assertTrue(harness.client.sent<TdApi.GetChatHistory>().isNotEmpty())
+    }
+
+    @Test
+    fun `reconciliation scans bounded Saved Messages topics when root history is empty`() = runBlocking {
+        val marker = TdlibTestData.marker()
+        val token = "fcg-upload-topic-fallback-token"
+        val caption = requireNotNull(TdlibCaption.build(marker, token))
+        val topicChat = TdlibTestData.privateChat().apply { viewAsTopics = true }
+        val topicMessage = TdlibTestData.documentMessage(302, TdlibTestData.SELF_CHAT_ID, caption)
+        var emittedTopic = false
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.CreatePrivateChat -> topicChat
+                is TdApi.GetChat -> topicChat
+                is TdApi.SearchChatMessages -> TdApi.FoundChatMessages(0, emptyArray(), 0)
+                is TdApi.GetChatHistory -> TdApi.Messages(0, emptyArray())
+                is TdApi.LoadSavedMessagesTopics -> {
+                    if (!emittedTopic) {
+                        emittedTopic = true
+                        harness.client.emit(
+                            TdApi.UpdateSavedMessagesTopic(
+                                TdApi.SavedMessagesTopic(
+                                    9001L,
+                                    TdApi.SavedMessagesTopicTypeMyNotes(),
+                                    false,
+                                    5L,
+                                    null,
+                                    null,
+                                ),
+                            ),
+                        )
+                    }
+                    TdApi.Ok()
+                }
+                is TdApi.GetSavedMessagesTopicHistory -> TdApi.Messages(1, arrayOf(topicMessage))
+                else -> backend.handle(function)
+            }
+        }
+        val destination = harness.gateway.listDestinations().success()
+            .single { it.kind == DestinationKind.SAVED_MESSAGES }
+
+        val found = harness.gateway.findByClientToken(
+            destination.id,
+            destination.remotePeerId,
+            token,
+        ).success()
+        assertNotNull(found)
+        assertEquals("302", found!!.reference.remoteMessageId)
+        assertTrue(harness.client.sent<TdApi.GetSavedMessagesTopicHistory>().isNotEmpty())
+    }
+
+    @Test
+    fun `channels without inspectable username metadata are excluded fail closed`() = runBlocking {
+        harness.factory.responder = { function ->
+            if (function is TdApi.GetSupergroup &&
+                function.supergroupId == TdlibTestData.CHANNEL_SUPERGROUP_ID
+            ) {
+                TdlibTestData.privateSupergroup().apply { usernames = null }
+            } else {
+                backend.handle(function)
+            }
+        }
+        val destinations = harness.gateway.listDestinations().success()
+        assertEquals(1, destinations.size)
+        assertEquals(DestinationKind.SAVED_MESSAGES, destinations.single().kind)
+    }
+
+    @Test
+    fun `downloads the remote original and reports its real hash`() = runBlocking {
+        val bytes = "hello".toByteArray()
+        val filesDirectory = harness.storage.filesDirectory.apply { mkdirs() }
+        val local = File(filesDirectory, "downloaded.bin").apply { writeBytes(bytes) }
+        val message = TdlibTestData.documentMessage(
+            400,
+            TdlibTestData.SELF_CHAT_ID,
+            TdlibTestData.marker(),
+            localPath = local.absolutePath,
+        )
+        backend.messages[400] = message
+        backend.files[55] = (message.content as TdApi.MessageDocument).document.document
+
+        val reference = RemoteReference(
+            destinationId = TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID),
+            remotePeerId = TdlibTestData.SELF_CHAT_ID.toString(),
+            remoteMessageId = "400",
+            remoteFileReference = "55",
+            remoteFileSizeBytes = bytes.size.toLong(),
+        )
+        val sink = ByteArrayOutputStream()
+        val receipt = harness.gateway.downloadOriginal(reference, sink).success()
+        assertEquals(bytes.size.toLong(), receipt.bytesWritten)
+        assertEquals(Sha256.hex(bytes), receipt.sha256)
+        assertTrue(bytes.contentEquals(sink.toByteArray()))
+
+        val missing = harness.gateway.downloadOriginal(
+            reference.copy(remoteMessageId = "999"),
+            ByteArrayOutputStream(),
+        ).failure()
+        assertEquals(ErrorCategory.REMOTE_UNAVAILABLE, missing.category)
+    }
+
+    @Test
+    fun `downloads outside FCG session storage are rejected as an integrity failure`() = runBlocking {
+        val bytes = "hello".toByteArray()
+        val outside = File(harness.tempRoot, "outside.bin").apply { writeBytes(bytes) }
+        val message = TdlibTestData.documentMessage(
+            401,
+            TdlibTestData.SELF_CHAT_ID,
+            TdlibTestData.marker(),
+            localPath = outside.absolutePath,
+        )
+        backend.messages[401] = message
+        backend.files[55] = (message.content as TdApi.MessageDocument).document.document
+
+        val reference = RemoteReference(
+            destinationId = TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID),
+            remotePeerId = TdlibTestData.SELF_CHAT_ID.toString(),
+            remoteMessageId = "401",
+            remoteFileReference = "55",
+            remoteFileSizeBytes = bytes.size.toLong(),
+        )
+        val failure = harness.gateway.downloadOriginal(reference, ByteArrayOutputStream()).failure()
+        assertEquals(ErrorCategory.INTEGRITY_MISMATCH, failure.category)
+    }
+
+    @Test
+    fun `enumerates marked remote items with a bounded cursor`() = runBlocking {
+        val marker = TdlibTestData.marker()
+        backend.history = arrayOf(
+            TdlibTestData.documentMessage(500, TdlibTestData.SELF_CHAT_ID, marker),
+            TdlibTestData.documentMessage(499, TdlibTestData.SELF_CHAT_ID, "not an FCG item"),
+        )
+        val destination = harness.gateway.listDestinations().success()
+            .single { it.kind == DestinationKind.SAVED_MESSAGES }
+
+        val first = harness.gateway.enumerateDestination(destination.id).success()
+        assertEquals(1, first.items.size)
+        assertEquals(destination.id, first.items.single().reference.destinationId)
+        assertEquals(marker, first.items.single().marker)
+        assertEquals(5L, first.items.single().sizeBytes)
+        assertNotNull(first.nextPageToken)
+
+        backend.history = emptyArray()
+        val second = harness.gateway.enumerateDestination(destination.id, first.nextPageToken).success()
+        assertTrue(second.items.isEmpty())
+        assertNull(second.nextPageToken)
+
+        val invalid = harness.gateway.enumerateDestination(destination.id, "v1|bad").failure()
+        assertEquals(ErrorCategory.UNKNOWN_REDACTED, invalid.category)
+    }
+
+    @Test
+    fun `deletes remote copies with Saved Messages and channel semantics`() = runBlocking {
+        val savedReference = RemoteReference(
+            TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID),
+            TdlibTestData.SELF_CHAT_ID.toString(),
+            "500",
+        )
+        assertTrue(harness.gateway.deleteRemote(savedReference) is GatewayResult.Success)
+        assertEquals(false, backend.deletedRevoke)
+        assertEquals(listOf(500L), backend.deletedMessageIds)
+
+        val channelReference = RemoteReference(
+            TdlibTestData.destinationId(TdlibTestData.CHANNEL_ID),
+            TdlibTestData.CHANNEL_ID.toString(),
+            "501",
+        )
+        assertTrue(harness.gateway.deleteRemote(channelReference) is GatewayResult.Success)
+        assertEquals(true, backend.deletedRevoke)
+        assertEquals(listOf(501L), backend.deletedMessageIds)
+    }
+
+    @Test
+    fun `availability reports missing and available remote messages honestly`() = runBlocking {
+        val reference = RemoteReference(
+            TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID),
+            TdlibTestData.SELF_CHAT_ID.toString(),
+            "600",
+        )
+        assertEquals(
+            RemoteAvailabilityStatus.MISSING,
+            harness.gateway.checkRemoteAvailability(reference).success(),
+        )
+        backend.messages[600] = TdlibTestData.documentMessage(600, TdlibTestData.SELF_CHAT_ID, null)
+        assertEquals(
+            RemoteAvailabilityStatus.AVAILABLE,
+            harness.gateway.checkRemoteAvailability(reference).success(),
+        )
+    }
+
+    @Test
+    fun `authorization flow maps phone code and password states`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateWaitPhoneNumber()
+                is TdApi.SetAuthenticationPhoneNumber -> {
+                    harness.client.emit(
+                        TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateWaitCode()),
+                    )
+                    TdApi.Ok()
+                }
+                is TdApi.CheckAuthenticationCode -> {
+                    harness.client.emit(
+                        TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateReady()),
+                    )
+                    TdApi.Ok()
+                }
+                is TdApi.GetMe -> TdlibTestData.user()
+                else -> TdApi.Ok()
+            }
+        }
+        val begun = harness.gateway.beginAuthorization().success()
+        assertEquals(AuthFlowState.WAITING_PHONE_NUMBER, begun.state)
+        val code = harness.gateway.submitPhoneNumber("+15551234567").success()
+        assertEquals(AuthFlowState.WAITING_CODE, code.state)
+        val connected = harness.gateway.submitVerificationCode("12345").success()
+        assertEquals(AuthFlowState.CONNECTED, connected.state)
+    }
+
+    @Test
+    fun `password step is mapped without exposing the password`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateWaitPassword()
+                is TdApi.CheckAuthenticationPassword -> {
+                    harness.client.emit(
+                        TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateReady()),
+                    )
+                    TdApi.Ok()
+                }
+                is TdApi.GetMe -> TdlibTestData.user()
+                else -> TdApi.Ok()
+            }
+        }
+        val status = harness.gateway.beginAuthorization().success()
+        assertEquals(AuthFlowState.WAITING_PASSWORD, status.state)
+        val connected = harness.gateway.submitPassword("correct horse battery staple").success()
+        assertEquals(AuthFlowState.CONNECTED, connected.state)
+        assertFalse(connected.safeDetail.orEmpty().contains("correct horse"))
+    }
+
+    @Test
+    fun `invalid phone input is rejected before any Telegram request`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateWaitPhoneNumber()
+                else -> TdApi.Ok()
+            }
+        }
+        harness.gateway.beginAuthorization().success()
+        val failure = harness.gateway.submitPhoneNumber("not a phone\nnumber").failure()
+        assertEquals(ErrorCategory.AUTH_REQUIRED, failure.category)
+        assertTrue(harness.client.sent<TdApi.SetAuthenticationPhoneNumber>().isEmpty())
+    }
+}

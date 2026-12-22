@@ -1,6 +1,7 @@
 package com.fcg.app
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import com.fcg.core.data.ArchiveReconstructionService
 import com.fcg.core.data.BackupCoordinator
@@ -28,6 +29,9 @@ import com.fcg.core.security.LogSink
 import com.fcg.core.security.SafeLogger
 import com.fcg.core.telegramapi.TelegramGateway
 import com.fcg.core.telegramapi.UnconfiguredTelegramGateway
+import com.fcg.core.telegramtdlib.TdlibCredentials
+import com.fcg.core.telegramtdlib.TdlibStorageConfig
+import com.fcg.core.telegramtdlib.TdlibTelegramGateway
 import com.fcg.core.work.AndroidDeviceConditions
 import com.fcg.core.work.BackupWorkScheduler
 import com.fcg.core.work.OrchestratorQueueWorkRunner
@@ -46,8 +50,8 @@ private object AndroidLogSink : LogSink {
 
 /**
  * Manual dependency container for the Phase 1 composition root. It wires tested core modules and
- * keeps all live Telegram behavior behind the unconfigured, fail-closed gateway until OD-01/OD-02
- * are resolved by the owner.
+ * selects the live TDLib gateway only when valid build-time Telegram application credentials are
+ * present. Without them the app remains fail-closed and performs no network calls.
  */
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -56,8 +60,21 @@ class AppContainer(context: Context) {
 
     val database: FcgDatabase = FcgDatabase.builder(appContext).build()
 
-    /** Production-safe placeholder: no network calls, credentials or Telegram assumptions. */
-    val gateway: TelegramGateway = UnconfiguredTelegramGateway()
+    val keyProvider = AndroidKeystoreKeyProvider()
+
+    val secretStore: AesGcmSecretStore by lazy {
+        AesGcmSecretStore(
+            keyProvider = keyProvider,
+            backend = FileEncryptedBlobBackend(File(appContext.filesDir, "secure")),
+        )
+    }
+
+    /**
+     * Live Telegram gateway when the private build supplied valid application credentials;
+     * otherwise the unconfigured fail-closed gateway. The API hash is an application identifier,
+     * not a user secret; the user's session and TDLib database key are protected separately.
+     */
+    val gateway: TelegramGateway = createTelegramGateway()
 
     val mediaPermissionInspector = AndroidMediaPermissionInspector(appContext)
 
@@ -117,20 +134,26 @@ class AppContainer(context: Context) {
         timeProvider = timeProvider,
     )
 
-    val keyProvider = AndroidKeystoreKeyProvider()
-
-    val secretStore: AesGcmSecretStore by lazy {
-        AesGcmSecretStore(
-            keyProvider = keyProvider,
-            backend = FileEncryptedBlobBackend(File(appContext.filesDir, "secure")),
-        )
-    }
-
     /**
      * Lazy because WorkManager initialization reads FcgApplication.workManagerConfiguration, which
      * depends on this container; creating the scheduler eagerly would re-enter WorkManager setup.
      */
     val backupWorkScheduler: BackupWorkScheduler by lazy {
         BackupWorkScheduler(appContext)
+    }
+
+    private fun createTelegramGateway(): TelegramGateway {
+        val credentials = TdlibCredentials.from(
+            BuildConfig.TELEGRAM_API_ID,
+            BuildConfig.TELEGRAM_API_HASH,
+        ) ?: return UnconfiguredTelegramGateway()
+        val root = File(appContext.filesDir, "telegram-tdlib")
+        val storage = TdlibStorageConfig(
+            databaseDirectory = File(root, "database"),
+            filesDirectory = File(root, "files"),
+            stagingDirectory = File(appContext.cacheDir, "telegram-upload-staging"),
+            systemVersion = "Android ${Build.VERSION.RELEASE}",
+        )
+        return TdlibTelegramGateway(credentials, storage, secretStore)
     }
 }

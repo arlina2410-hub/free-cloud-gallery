@@ -26,6 +26,7 @@ include(
     ":core:model",
     ":core:security",
     ":core:telegram-api",
+    ":core:telegram-tdlib",
     ":core:database",
     ":core:data",
     ":core:media",

@@ -1,11 +1,12 @@
-# FCG Phase 1 Backend Foundations — Architecture and Trade-offs (P1.1)
+# FCG Phase 1 Backend Foundations — Architecture and Trade-offs
 
-Status: engineering record of the local P1.1 implementation (2026-12-21). This document describes
-what was built for the authorized P1.1 increment. It does not approve or revise `PRD.md`, does not
-close any owner decision (OD-01/OD-02/OD-12 and others remain open), and does not make the
-architecture/stack/product approval gates disappear. The owner's session instruction authorized
-this implementation run locally; any final adoption of stack, minSdk, or dependencies still requires
-the product owner's recorded review.
+Status: engineering record of the P1.1 implementation (2026-12-21), updated 2026-12-22 to record
+the owner-authorized Phase 1 TDLib adapter and completion work. This document describes what is
+built; it does not approve or revise the draft `PRD.md` and does not resolve open product decisions
+(OD-01–OD-18, including the Telegram API terms/compliance question and device/SDK policy). The
+owner's 2026-12-22 instruction approved the decisions made for Phase 1 and directed completion and
+merge to `main`; live Telegram and physical-device validation remain unexecuted in this environment
+and are recorded as such below and in the Phase 1 completion report.
 
 ## 1. Module graph
 
@@ -14,11 +15,15 @@ graph TD
     app[:app Android application<br/>composition root] --> model[:core:model<br/>pure Kotlin domain]
     app --> security[:core:security<br/>pure Kotlin]
     app --> tgapi[:core:telegram-api<br/>pure Kotlin]
+    app --> tdlib[:core:telegram-tdlib<br/>Android TDLib adapter]
     app --> database[:core:database<br/>Android Room]
     app --> data[:core:data<br/>Android services]
     app --> media[:core:media<br/>Android media I/O]
     app --> work[:core:work<br/>WorkManager integration]
     tgapi --> model
+    tdlib --> tgapi
+    tdlib --> security
+    tdlib --> model
     security --> model
     database --> model
     data --> model
@@ -32,9 +37,12 @@ graph TD
 
 Dependency direction is one way. `:core:model` has no Android or third-party runtime dependency.
 `:core:security` and `:core:telegram-api` are JVM modules so their contracts cannot accidentally
-depend on Android framework types. `:core:media` depends only on `:core:model` (plus AndroidX Exif);
-it does not touch the database. `:core:data` owns coordination and transactions; `:core:work` is a
-thin WorkManager adapter around `BackupOrchestrator`; `:app` is the only composition root.
+depend on Android framework types. `:core:telegram-tdlib` is an Android library module that adapts
+TDLib to `TelegramGateway` and depends on the model, security and gateway API modules; its
+transport boundary is injectable so JVM tests never load the native `tdjni` library.
+`:core:media` depends only on `:core:model` (plus AndroidX Exif); it does not touch the database.
+`:core:data` owns coordination and transactions; `:core:work` is a thin WorkManager adapter around
+`BackupOrchestrator`; `:app` is the only composition root.
 
 ## 2. Key decisions and trade-offs
 
@@ -43,8 +51,10 @@ thin WorkManager adapter around `BackupOrchestrator`; `:app` is the only composi
 | Kotlin multi-module Android project, no Hilt/Compose/UI framework in P1.1 | Enforces boundaries and keeps Phase 1 testable on the JVM/Robolectric without committing to a Phase 2 UI stack | Manual dependency wiring in `AppContainer`; no screens/Activity exist yet |
 | Reactor-style state machine in `:core:model` (`WorkStateMachine`, `RetryStateMachine`, `LeaseRecovery`) | Confirmation invariants are testable without database or network; illegal transitions rejected | Orchestrator must persist every transition explicitly through repository methods |
 | Room v1 with exported schema, explicit migration array, no destructive fallback | Durable local/remote/queue state and upgrade safety; schema checked into `core/database/schemas/` | `MIGRATIONS` is empty because v1 is initial; any future schema change must add a real migration |
-| `TelegramGateway` provider-neutral interface with deterministic fake and fail-closed production placeholder | Lets orchestration, idempotency, reconstruction and restore be tested now without choosing Bot API/TDLib or assuming Telegram policy compliance | No live Telegram adapter, account lifecycle, Saved Messages/private-channel proof, or network permission exists yet |
-| `UnconfiguredTelegramGateway` in `:app` | Fails closed (AUTH_REQUIRED/UNAVAILABLE) and makes no network calls while OD-01/OD-02 are unresolved | No upload or restore can succeed in the assembled app until an approved adapter is supplied |
+| `TelegramGateway` provider-neutral interface with deterministic fake and live TDLib adapter | Lets orchestration, idempotency, reconstruction and restore be tested without a device or network, while the live app uses the owner-approved TDLib user-account path | TDLib adds native `libtdjni.so` for four ABIs, a community-maintained prebuilt supply-chain dependency, and Android-only testing limits; live Telegram service behavior and API Terms compliance remain unverified platform/owner risks |
+| `UnconfiguredTelegramGateway` fallback in `:app` | Fails closed (AUTH_REQUIRED/UNAVAILABLE) and makes no network calls when build-time `FCG_TELEGRAM_API_ID`/`FCG_TELEGRAM_API_HASH` are absent; the live `TdlibTelegramGateway` is selected only when both validate | No upload or restore can succeed in an unconfigured build; credentials are application identifiers embedded in the APK, not user secrets |
+| TDLib database key generated per device and stored as an AES-256-GCM secret under `tdlib_database_key_v1` | TDLib database/files live under app-private `filesDir/telegram-tdlib`; the key is wrapped by the Android Keystore alias `fcg_secret_key_v1` and never logged | Real Android Keystore path remains device-unverified; logout/cancel clear local TDLib data/key only, never remote content |
+| Build-time Telegram credentials only; no secret in source or CI artifacts | A private build can supply the application's own API ID/hash; public/fork CI builds stay fail-closed; invalid or partial values fail the build without echoing values | The API hash is extractable from any distributed APK; owning application credentials and Telegram terms compliance remain release gates |
 | Original bytes are always streamed; SHA-256 + byte count verified | Preserves originals; detects changed local files, tampered receipts, corrupt downloads and ambiguous uploads | No remote hash verification is claimed unless a gateway advertises it; live API verification remains unproven |
 | Upload confirmation commits remote record + `CONFIRMED` in one transaction from `VERIFYING` | Prevents showing unconfirmed work as backed up if the process dies between remote success and local persistence | Orphan remote items can remain after process death; reconciliation via client token handles the ambiguous outcome |
 | Restore stages download in app cache, verifies size/hash, then inserts MediaStore item with `IS_PENDING=1` and publishes only after a second verification | Prevents partial/corrupted files appearing in the user's gallery; on retry after process death between publication and database commit, an exact size/SHA-256 matching same-name published row is adopted via `reuseVerifiedExistingFile` without duplicate bytes or rows | Startup cleanup removes orphaned `fcg-restore-*.part` files from process death while preserving active and unrelated files; low-storage preflight is a snapshot, not a guarantee; pending rows are not adopted; explicit-duplicate crash retry remains a residual cross-store risk |
@@ -53,7 +63,7 @@ thin WorkManager adapter around `BackupOrchestrator`; `:app` is the only composi
 | Permission mapping treats Android 14+ selected-photos access as `PARTIAL`, never `FULL` | Truthful UX/data contract; partial/denied discovery never marks unseen local items `MISSING` | Full-scan completeness is only claimed when state is `FULL`; partial library coverage is intentionally incomplete |
 | WorkManager on-demand initialization via `Configuration.Provider`; immediate and delayed wakeups use separate unique work names | Custom `WorkerFactory` injects the queue runner; delayed wakeup can be replaced without cancelling an in-flight pump | Constraint changes do not yet have a dedicated system callback; the worker schedules a 15-minute fallback wakeup and the future UI/lifecycle must kick immediately when conditions change |
 | Fail-closed local auth provider in `:app` | The Backup Gallery starts locked and cannot unlock until a real BiometricPrompt/device-credential host exists | Users cannot unlock Backup Gallery in P1.1; real system authentication is deferred to the Phase 2 UI |
-| AES-256-GCM secret envelopes with non-exportable Android Keystore key and atomic private-file backend | Provides the security boundary without storing plaintext secrets in DB/logs/backups | No Telegram secrets are written yet; Android Keystore path is not exercised by Robolectric tests and needs device verification |
+| AES-256-GCM secret envelopes with non-exportable Android Keystore key and atomic private-file backend | Provides the security boundary for secrets such as the TDLib database key without storing plaintext secrets in DB/logs/backups | The Android Keystore path is not exercised by Robolectric tests and needs device verification |
 | No Chitralaya code or assets used | Licence discrepancy remains unresolved; no copied/derived code | All implementation was written independently against the PRD and P1.0 evidence |
 | minSdk 29 / compile+target 36 for this implementation | Matches the P1.0 engineering proposal and available SDK 36 | OD-12 is still open; this is an engineering choice for the increment, not owner-approved support policy |
 
@@ -216,27 +226,105 @@ Tables:
   detection; `AndroidKeystoreKeyProvider` produces a non-exportable AES key; file backend stores
   only envelopes atomically in app-private storage.
 - App manifest disables backup/data transfer extraction and cleartext traffic and declares narrow
-  media permissions plus `ACCESS_NETWORK_STATE`; no `INTERNET` permission is declared yet. The
-  merged manifest also inherits WorkManager's manifest permissions (`WAKE_LOCK`,
-  `RECEIVE_BOOT_COMPLETED`, `FOREGROUND_SERVICE`) and AndroidX Core's signature-protected dynamic
-  receiver permission; these library components need Phase 3 review.
+  media permissions plus `ACCESS_NETWORK_STATE` and `INTERNET`. `INTERNET` is required by the live
+  TDLib adapter and is inactive in the credentialed-off fail-closed build; local-gallery code paths
+  do not make network calls. The merged manifest also inherits WorkManager's manifest permissions
+  (`WAKE_LOCK`, `RECEIVE_BOOT_COMPLETED`, `FOREGROUND_SERVICE`) and AndroidX Core's signature-protected
+  dynamic receiver permission; these library components need Phase 3 review.
+- TDLib's own logging is suppressed through a no-op log-message handler and best-effort
+  `SetLogStream(LogStreamEmpty())`/verbosity 0 before client creation. FCG never logs credentials,
+  phone/code/password input, session paths, raw TDLib errors or database keys; errors are mapped to
+  the redacted provider-neutral taxonomy. TDLib database/files directories and upload staging are
+  app-private and excluded from backup extraction.
 - No app-owned exported components are declared (WorkManager's library `SystemJobService` and
   `DiagnosticsReceiver` are exported with platform permissions as supplied by the library). No
   secrets, personal media or credentials are present in code/tests/reports.
 
 ## 8. Deferred and unresolved
 
-- Live Telegram path (OD-01/OD-02): TDLib/Bot API adapter, account/session lifecycle, destination
-  verification against real Telegram, live upload/download/enumeration/delete/limits/rate-limit
-  evidence, and any live-test authorization are not implemented and not tested.
+- Live Telegram service validation: the TDLib adapter is implemented and unit-tested with a fake
+  transport, but no build had `FCG_TELEGRAM_API_ID`/`FCG_TELEGRAM_API_HASH` configured, no controlled
+  Telegram test account was available, and no live authorization, Saved Messages/private-channel,
+  upload/download, enumeration, deletion, rate-limit or fresh-install proof was run. Telegram API
+  Terms compliance (specialised gallery/backup use of a user-account client) remains an unresolved
+  owner/platform release risk despite the owner's authorization to implement the adapter.
 - Chitralaya reuse is blocked by the GPL-3.0 vs Apache-2.0 discrepancy; no code was copied.
-- OD-12 device/SDK/performance policy remains unconfirmed (minSdk 29 chosen for this increment).
+- OD-12 device/SDK/performance policy remains unconfirmed (minSdk 29 / target 36 chosen for this
+  implementation; TDLib ships `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` native libraries).
 - Phase 2 UI, real system authentication prompt, viewer/editor/share flows, and dedicated Phase 3
   security audit have not started.
 - Physical-device tests, emulator UI tests, performance benchmarks and live Telegram tests were not
   run; no such verification is claimed.
+- Live Telegram behavior after external deletion, Telegram-side permission changes, account session
+  revocation, TDLib topic-mode Saved Messages enumeration and server-side search tokenization can
+  only be validated with a configured account/device. FCG bounds search/reconciliation and falls back
+  to a bounded exact-token history scan when search misses, but live semantics remain unverified.
 - Restore retry adoption handles exact-byte published files for ordinary restores; explicit
   duplicate restores still choose a new unique name on retry, so process death between publication
   and database commit can leave an extra duplicate. Pending MediaStore rows are not adopted (they
   are hidden from FCG and may await OS/cache cleanup). These are residual cross-store atomicity
   limitations, not claims of transactional MediaStore/DB coordination.
+
+## 9. Live TDLib adapter (Phase 1 completion, 2026-12-22)
+
+Module `:core:telegram-tdlib` implements `TelegramGateway` using TDLib's Java/JNI client:
+
+- **Credentials and fail-closed selection.** `app/build.gradle.kts` reads optional
+  `FCG_TELEGRAM_API_ID` (positive integer) and `FCG_TELEGRAM_API_HASH` (32 hex characters) from the
+  build environment and writes them to generated `BuildConfig` fields without printing values.
+  Absent values leave `AppContainer` on `UnconfiguredTelegramGateway`; invalid or partial non-empty
+  values fail the build. `TdlibCredentials.from` independently validates and yields `null` on invalid
+  input, and redacts the hash from `toString()`. CI builds pass no credential secrets.
+- **Session and storage.** `TdlibSession` lazily creates one TDLib client through an injectable
+  `TdlibClientFactory` (`RealTdlibClientFactory` on device). On `WaitTdlibParameters` it generates a
+  random 32-byte database key (reusing an existing valid key), stores it via `AesGcmSecretStore`
+  under `tdlib_database_key_v1`, passes it to `SetTdlibParameters`, and zeroizes its local copy.
+  Database/files directories are app-private under `filesDir/telegram-tdlib`; upload staging is under
+  `cacheDir/telegram-upload-staging` and cleaned on startup/completion/failure. Missing-key
+  orphaned session directories are removed before creating a fresh session.
+- **Authorization.** Auth states project to the provider-neutral `AuthFlowState`:
+  phone number, verification code, 2FA password, connected, disconnected, cancelled and honest
+  `UNAVAILABLE` for unsupported challenges (email/registration/other-device/Premium). Inputs are
+  validated and never returned or logged. `cancelAuthorization` clears only local pending session
+  data. `logout` sends TDLib `LogOut` (best-effort), closes/destroys the local client, and deletes
+  TDLib directories and the database key; remote media is untouched.
+- **Destinations.** `listDestinations` returns Saved Messages (self private chat via
+  `CreatePrivateChat(me.id, false)`) and private channels found through `LoadChats` on main/archive
+  lists plus TDLib chat updates. Public channels (any active/editable/collectible/secondary username)
+  and channels without inspectable empty username metadata are excluded. Membership is checked via
+  `GetChatMember`; posting/deletion capabilities require creator or administrator rights, while
+  member channels are listed as read-only/unavailable-for-upload. `verifyDestination` re-resolves and
+  compares identity. Destination IDs are derived from provider/account/peer; public-channel
+  substitution is impossible because resolution re-checks the same eligibility rules.
+- **Original upload.** Uploads are staged to a private file with bounded buffering and verified
+  against declared size and SHA-256 before sending; mismatch/growth/truncation/cancellation fails
+  without leaving staged bytes. The original is sent as `InputMessageDocument`/`InputFileLocal` with
+  a caption containing the existing `FCG1|...` marker on line 1 and a separate
+  `FCG-TOKEN=<clientToken>` line, within Telegram's 1024-character caption limit. Confirmation
+  requires `UpdateMessageSendSucceeded` carrying the final message in the requested chat with the
+  exact marker/token and matching non-zero document size; failed sends map TDLib errors and retry
+  windows. Temporary-message outcome correlation and a bounded recent-history fallback implement
+  `findByClientToken` reconciliation after ambiguous outcomes/process death. Local staging is deleted
+  after the send attempt regardless of outcome.
+- **Download/delete/availability/enumeration.** `downloadOriginal` resolves the referenced message,
+  checks document size, uses `DownloadFile`/`GetFile` polling until TDLib reports a completed local
+  file, copies from that app-private file with bounded buffers, re-hashes SHA-256, and validates
+  byte counts. Deletion calls `DeleteMessages` with Saved Messages `revoke=false` and channel
+  `revoke=true`; missing messages map to `REMOTE_UNAVAILABLE`. Availability uses `GetMessage` and
+  distinguishes available/missing/access-denied. Enumeration pages `GetChatHistory` with a bounded
+  opaque cursor, transitions to Saved Messages topics when `viewAsTopics` is set via
+  `LoadSavedMessagesTopics`/`GetSavedMessagesTopicHistory`, parses valid FCG markers, and returns
+  stable remote references.
+- **Limits and honesty.** The adapter exposes a conservative 4,000 MiB per-file limit (TDLib's
+  compiled `MAX_FILE_SIZE`) for both upload and download and states `canVerifyRemoteSha256=false`;
+  upload confirmation records remote size only and FCG stores its own original SHA-256 locally.
+  Oversized or unsupported inputs fail before upload without modifying originals. No Telegram Premium
+  requirement is introduced; actual account/API limits remain subject to live validation.
+- **Dependencies/risks.** TDLib is supplied by the prebuilt Maven Central AAR
+  `io.github.tdlib-android:core:0.1.6` (TDLib 1.8.72, BSL-1.0), SHA-256
+  `07457bd11b30a084af6ebda954a5d1dfb954dad8f24e9b3cf23e9a31ab57333a`, with native `libtdjni.so` for
+  `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` (~86 MB uncompressed). This community-maintained
+  prebuilt is a supply-chain risk recorded in `docs/dependencies/dependency-inventory.md`; a locally
+  built official TDLib AAR is a future hardening option requiring NDK/SDK work. Unit tests use
+  `FakeTdlibClient` and never load `tdjni`; live Telegram/device/Keystore/instrumentation tests were
+  not run in this environment.

@@ -11,7 +11,11 @@
     <!-- Required to evaluate persisted network constraints before any backup/restore transfer. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- No INTERNET permission yet: no live Telegram adapter is approved or implemented in P1.1. -->
+    <!--
+        The live TDLib adapter needs outbound HTTPS/WSS to Telegram. It is inactive unless the
+        private build supplied valid application credentials; local-gallery operation does not use it.
+    -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:name=".FcgApplication"

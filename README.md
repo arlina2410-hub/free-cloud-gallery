@@ -5,14 +5,17 @@ Backup Gallery — browse and retrieve media that FCG has verified as backed up 
 Telegram backup is optional and user-controlled. FCG is intended to preserve original file content and must never report an item as backed up until remote success has been confirmed and a usable retrieval reference has been saved. Local copies and remote backups are separate; deleting one must not silently delete the other.
 FCG is a new gallery product. Reference projects may be studied for engineering ideas, but their code, architecture, licensing and suitability must be evaluated before reuse. The FCG interface is to be designed independently.
 Project status
-Current stage: Phase 1 — Backend planning and research (P1.0).
-The product requirements document is currently marked draft for owner review. Requirements or decisions marked OPEN DECISION, REQUIRES VALIDATION, or PROPOSED are not approved decisions. Implementation must not begin until the product owner has reviewed and approved the PRD, the relevant technical plan, and any blocking decisions.
+Current stage: Phase 1 — Backend foundations implemented (2026-12-22) for Phase 2 handoff.
+The repository contains the tested Phase 1 backend: permission-aware local media catalogue, Room v1 persistence, durable backup/restore/reconciliation/deletion queue and orchestration, resumable archive reconstruction, baseline security/logging/auth-gate contracts, WorkManager integration, a provider-neutral Telegram gateway contract, and a live TDLib adapter in `:core:telegram-tdlib`.
+The product owner's 2026-12-22 instruction approved the Phase 1 engineering decisions and directed completion and delivery to `main`. `PRD.md` remains unmodified at Version 1.0 draft for owner review; requirements or decisions marked OPEN DECISION, REQUIRES VALIDATION, or PROPOSED remain open product decisions. Telegram API terms compliance for a specialised gallery/backup user-account client remains a release/platform risk to resolve before distribution.
+The live TDLib adapter is selected only when a private build supplies both `FCG_TELEGRAM_API_ID` and `FCG_TELEGRAM_API_HASH` through the build environment. When they are absent, the app builds fail-closed and makes no Telegram network calls. Credential values must never be committed, logged or pasted into reports; an API hash embedded in a distributed APK is extractable and is not a user secret. The TDLib database key and user session are protected with the Android Keystore-backed secret store.
+Live Telegram authorization/destination/transfer/reconstruction tests and physical-device/emulator/instrumentation validation were not executed in the Phase 1 environment (no credentials, controlled Telegram test account, device or NDK were available). The adapter is covered by JVM tests using a fake TDLib transport; see `reports/phase-1-backend/` for exact evidence, limitations and unverified areas.
 The planned delivery sequence is:
 Phase 1 — Backend: investigate feasibility and references, agree the architecture, and build the approved backend and data foundations.
 Phase 2 — Frontend: build the complete FCG gallery interface as its own product.
 Phase 3 — Security: perform the dedicated security review, hardening, remediation and verification. Baseline security and privacy work is required in every phase, not postponed until Phase 3.
 Separate Final Check: verify end-to-end PRD acceptance, security, engineering quality, builds, CI and real-device behavior after all three phases.
-Only Phase 1 is currently being prepared. Do not begin Phase 2, Phase 3, or the Final Check without explicit owner authorization.
+Phase 2 and Phase 3 have not been started; do not begin them without explicit owner authorization.
 Start here
 Read the controlling documents before doing project work:
 PRD.md — product requirements and acceptance criteria; product source of truth once approved.
@@ -26,9 +29,11 @@ P1.0 — Planning and research — research, feasibility, source investigation, 
 P1.1 — Implementation — implement only the approved Phase 1 scope.
 P1.2 — Continuation — complete approved unfinished work without expanding scope.
 P1.3 — Completion and verification — verify Phase 1 against its acceptance criteria and produce the completion report. Do not start Phase 2.
+Owner-directed Phase 1 completion (2026-12-22) — add the TDLib adapter, secure session lifecycle and credential wiring; verify tests/build/CI and deliver Phase 1 to `main`.
 Reports
 Phase 1 reports belong in reports/phase-1-backend/. Use PHASE-1-REPORT-TEMPLATE.md as the reporting structure.
 Keep each prompt's report as a separate historical record. Reports must distinguish verified facts from assumptions and recommendations, include links or file references for research, record owner decisions, and provide test/build evidence. Never claim a test, build, audit or device check passed unless it was actually run and its result is recorded.
+The owner-directed Phase 1 completion evidence is recorded in `reports/phase-1-backend/PHASE-1-TDLIB-COMPLETION-REPORT.md`; historical P1.0–P1.3 reports are preserved unchanged.
 Working rules
 The PRD defines the product; do not silently change its requirements or scope.
 The product owner makes product and scope decisions. Agents investigate, recommend and explain trade-offs; they do not approve their own proposals.

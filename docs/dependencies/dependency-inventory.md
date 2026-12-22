@@ -1,11 +1,11 @@
-# FCG Dependency and Licence Inventory (P1.1)
+# FCG Dependency and Licence Inventory (Phase 1)
 
-Recorded: 2026-12-21. Source of versions: `gradle/libs.versions.toml` and module
-`build.gradle.kts` files. This is a direct-dependency engineering register, not a legal audit or a
-complete transitive notice file. Licence identifications below are from the upstream projects'
-well-known licence metadata; no automated licence-scanning tool (e.g. a full SPDX report over all
-transitive artifacts) was run in this environment. Phase 3 / owner review should verify transitive
-notices before distribution.
+Recorded: 2026-12-21; updated 2026-12-22 for the Phase 1 TDLib adapter. Source of versions:
+`gradle/libs.versions.toml` and module `build.gradle.kts` files. This is a direct-dependency
+engineering register, not a legal audit or a complete transitive notice file. Licence
+identifications below are from the upstream projects' metadata; no automated licence-scanning tool
+(e.g. a full SPDX report over all transitive artifacts) was run in this environment. Phase 3 / owner
+review should verify transitive notices before distribution.
 
 ## Direct dependencies
 
@@ -21,6 +21,28 @@ notices before distribution.
 | `androidx.work:work-runtime-ktx` | 2.12.0 | `:core:work`, `:app` | Persistent background work scheduling | Apache-2.0 | Yes |
 | `androidx.exifinterface:exifinterface` | 1.4.2 | `:core:media` | EXIF metadata reading | Apache-2.0 | Yes |
 | AndroidX Startup (transitive via WorkManager) | resolved transitively | `:app` runtime | App startup provider used by WorkManager | Apache-2.0 | Yes |
+| `io.github.tdlib-android:core` (prebuilt TDLib + Java/JNI binding) | 0.1.6 (TDLib 1.8.72) | `:core:telegram-tdlib` (shipped via `:app`) | Official TDLib client library (community-maintained prebuilt AAR) for the user-account backup path | BSL-1.0 (declared in the artifact POM; TDLib upstream licence) | Yes — Java binding plus `libtdjni.so` for `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` |
+
+### TDLib artifact provenance (recorded 2026-12-22)
+
+- Maven Central coordinates: `io.github.tdlib-android:core:0.1.6` (resolved from `mavenCentral()`).
+- AAR SHA-256 inspected before adoption:
+  `07457bd11b30a084af6ebda954a5d1dfb954dad8f24e9b3cf23e9a31ab57333a` (40,751,082 bytes), containing
+  88,909,407 bytes of entries; native `libtdjni.so` uncompressed total ~86 MB across the four ABIs.
+- AAR manifest declares only `minSdkVersion 26` and package `io.github.tdlibandroid.core`; no
+  permissions or exported components. Consumer ProGuard keeps `org.drinkless.tdlib.**`.
+- Upstream source commit recorded by the artifact maintainer:
+  `1d278035ae7c49688a6db9dcdb6d027af4617bb`. The Java binding resolves `kotlin-stdlib:2.0.21`
+  transitively; the project compiles against Kotlin 2.5.0.
+- The package is a community-maintained prebuilt distribution of TDLib, not a Telegram-published
+  AAR. This is a supply-chain and update-tracking risk; CI/build reproducibility still depends on
+  Maven Central availability. The release's POM metadata and embedded native binaries should be
+  re-verified before any public distribution or version update. Maintaining a locally built TDLib
+  from the official `tdlib/td` repository is a possible future hardening option but requires the
+  Android NDK and is out of scope for this environment (no NDK installed).
+- TDLib's Boost Software License 1.0 is permissive and does not impose source-disclosure
+  obligations, but the maintainer/upstream notices should be preserved in distribution as required
+  by the licence text. This register is not legal advice; Phase 3/owner review should confirm.
 
 ## Test-only dependencies (not shipped in the app APK)
 
@@ -58,9 +80,8 @@ to the runtime classpath. JUnit 4's EPL-1.0 is test-only and not bundled in the 
 
 | Candidate | Status | Reason |
 |---|---|---|
-| TDLib / Telegram client library / Bot API SDK | **Not added — blocked** | OD-01/OD-02 and Telegram API terms compliance are unresolved; no live adapter or credentials authorized |
-| Any Chitralaya CloudGallery code or assets | **Not used** | GPL-3.0 vs Apache-2.0/F-Droid licence discrepancy unresolved (see P1.0 §8) |
-| Hilt/Dagger, Compose, Media3, appcompat/biometric UI stack | **Not added in P1.1** | Belong to future approved UI/architecture decisions; fail-closed auth boundary is provided without them |
+| Chitralaya / cloud-gallery reference code or assets | **Not used** | GPL-3.0 vs Apache-2.0/F-Droid licence discrepancy unresolved (see P1.0 §9) |
+| Hilt/Dagger, Compose, Media3, appcompat/biometric UI stack | **Not added in Phase 1** | Belong to future approved UI/architecture decisions; fail-closed auth boundary is provided without them |
 | Ads, analytics, telemetry, crash reporting, paid/hosted SDKs | **Not added** | Explicitly prohibited without owner approval |
 | Destructive Room fallback (`fallbackToDestructiveMigration`) | **Not used** | Would violate data-preservation requirements |
 
@@ -76,3 +97,10 @@ to the runtime classpath. JUnit 4's EPL-1.0 is test-only and not bundled in the 
 - No secret, token, API hash, signing keystore, `local.properties`, or personal media is tracked
   or needed by the build; `.gitignore` excludes build output, local configuration, and key/secret
   files.
+- Telegram application credentials (`FCG_TELEGRAM_API_ID`, `FCG_TELEGRAM_API_HASH`) are optional
+  build-time environment inputs that must be supplied together. When both are absent, the app builds
+  in its fail-closed state (`UnconfiguredTelegramGateway`) and performs no network calls. Invalid or
+  partial non-empty values fail the build without echoing them, and `TdlibCredentials.from` also
+  fails closed for callers that bypass Gradle validation. Values are never logged, checked in, or
+  written to reports. An API hash embedded in a distributed APK is extractable and is not treated as
+  a user secret; the user's TDLib database key and session remain protected by the Android Keystore.
