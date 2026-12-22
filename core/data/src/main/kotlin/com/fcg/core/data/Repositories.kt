@@ -1,5 +1,6 @@
 package com.fcg.core.data
 
+import androidx.room.InvalidationTracker
 import androidx.room.withTransaction
 import com.fcg.core.database.ArchiveScanDao
 import com.fcg.core.database.ArchiveScanEntity
@@ -30,9 +31,17 @@ import com.fcg.core.model.IdempotencyKeys
 import com.fcg.core.model.LeaseRecovery
 import com.fcg.core.model.LocalAccessState
 import com.fcg.core.model.LocalBackupRelation
+import com.fcg.core.model.LocalFolderSummary
+import com.fcg.core.model.LocalMediaEntry
 import com.fcg.core.model.LocalMediaId
 import com.fcg.core.model.LocalMediaItem
+import com.fcg.core.model.LocalMediaPage
+import com.fcg.core.model.LocalMediaPageWithRelations
+import com.fcg.core.model.LocalMediaQuery
+import com.fcg.core.model.LocalMediaSort
+import com.fcg.core.model.LocalMediaVisibility
 import com.fcg.core.model.LocalSourceKind
+import com.fcg.core.model.MediaCategory
 import com.fcg.core.model.MediaDiscoveryResult
 import com.fcg.core.model.MediaPermissionState
 import com.fcg.core.model.NetworkPolicy
@@ -53,8 +62,14 @@ import com.fcg.core.model.WorkState
 import com.fcg.core.model.WorkStateMachine
 import com.fcg.core.telegramapi.GatewayResult
 import com.fcg.core.telegramapi.TelegramGateway
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
+import java.util.Locale
 
 class LocalMediaRepository(
     private val database: FcgDatabase,
@@ -193,6 +208,181 @@ class LocalMediaRepository(
     suspend fun relationFor(local: LocalMediaItem): LocalBackupRelation {
         val backups = database.remoteBackupDao().getByLocalMediaId(local.id.value).map { it.toModel() }
         return CopyRelationshipPolicy.relationFor(local, backups)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Additive read-only gallery queries (P2.1 A2). No schema or persisted-state changes.
+    // ---------------------------------------------------------------------------------------------
+
+    private data class PageFilters(
+        val visibility: Int,
+        val category: String?,
+        val folderMode: Int,
+        val folderId: String?,
+        val unknownDateOnly: Int,
+        val dateFrom: Long?,
+        val dateTo: Long?,
+        val searchPattern: String?,
+    )
+
+    /** Emits whenever local_media or remote_backups changes, then once immediately. */
+    fun observeCatalogueChanges(): Flow<Unit> = callbackFlow {
+        val observer = object : InvalidationTracker.Observer(TABLE_LOCAL_MEDIA, TABLE_REMOTE_BACKUPS) {
+            override fun onInvalidated(tables: Set<String>) {
+                trySend(Unit)
+            }
+        }
+        database.invalidationTracker.addObserver(observer)
+        trySend(Unit)
+        awaitClose { database.invalidationTracker.removeObserver(observer) }
+    }.conflate()
+
+    suspend fun queryPage(query: LocalMediaQuery): LocalMediaPage = database.withTransaction {
+        queryPageInternal(query)
+    }
+
+    suspend fun queryPageWithRelations(query: LocalMediaQuery): LocalMediaPageWithRelations =
+        database.withTransaction {
+            val page = queryPageInternal(query)
+            val relations = relationsForItems(page.items)
+            LocalMediaPageWithRelations(
+                entries = page.items.map { item ->
+                    LocalMediaEntry(
+                        item = item,
+                        relation = relations[item.id] ?: LocalBackupRelation.NOT_BACKED_UP,
+                    )
+                },
+                totalCount = page.totalCount,
+                offset = page.offset,
+                limit = page.limit,
+            )
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observePage(query: LocalMediaQuery): Flow<LocalMediaPage> =
+        observeCatalogueChanges().mapLatest { queryPage(query) }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observePageWithRelations(query: LocalMediaQuery): Flow<LocalMediaPageWithRelations> =
+        observeCatalogueChanges().mapLatest { queryPageWithRelations(query) }
+
+    suspend fun folderSummaries(category: MediaCategory? = null): List<LocalFolderSummary> =
+        dao.folderAggregates(category?.name).map { row ->
+            LocalFolderSummary(
+                folderId = row.folderId?.takeIf { it.isNotBlank() },
+                folderName = row.folderName?.trim()?.takeIf { it.isNotEmpty() },
+                totalCount = row.totalCount.toInt(),
+                photoCount = row.photoCount.toInt(),
+                videoCount = row.videoCount.toInt(),
+                fileCount = row.fileCount.toInt(),
+                latestDateMillis = row.latestDateMillis?.takeIf { it > 0 },
+            )
+        }.sortedWith(
+            compareBy<LocalFolderSummary> { if (it.folderId == null) 1 else 0 }
+                .thenBy { (it.folderName ?: "").lowercase(Locale.ROOT) }
+                .thenBy { it.folderId ?: "" },
+        )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeFolderSummaries(category: MediaCategory? = null): Flow<List<LocalFolderSummary>> =
+        observeCatalogueChanges().mapLatest { folderSummaries(category) }
+
+    suspend fun relationsFor(ids: Collection<LocalMediaId>): Map<LocalMediaId, LocalBackupRelation> {
+        if (ids.isEmpty()) return emptyMap()
+        val items = ids.distinct().mapNotNull { id -> dao.getById(id.value)?.toModel() }
+        return relationsForItems(items)
+    }
+
+    private suspend fun queryPageInternal(query: LocalMediaQuery): LocalMediaPage {
+        val filters = filtersFor(query)
+        val sort = when (query.sort) {
+            LocalMediaSort.NEWEST_FIRST -> 0
+            LocalMediaSort.OLDEST_FIRST -> 1
+            LocalMediaSort.NAME_ASC -> 2
+            LocalMediaSort.NAME_DESC -> 3
+        }
+        val rows = dao.queryPage(
+            visibility = filters.visibility,
+            category = filters.category,
+            folderMode = filters.folderMode,
+            folderId = filters.folderId,
+            unknownDateOnly = filters.unknownDateOnly,
+            dateFrom = filters.dateFrom,
+            dateTo = filters.dateTo,
+            searchPattern = filters.searchPattern,
+            sort = sort,
+            limit = query.limit,
+            offset = query.offset,
+        )
+        val total = dao.countMatching(
+            visibility = filters.visibility,
+            category = filters.category,
+            folderMode = filters.folderMode,
+            folderId = filters.folderId,
+            unknownDateOnly = filters.unknownDateOnly,
+            dateFrom = filters.dateFrom,
+            dateTo = filters.dateTo,
+            searchPattern = filters.searchPattern,
+        )
+        return LocalMediaPage(
+            items = rows.map { it.toModel() },
+            totalCount = total,
+            offset = query.offset,
+            limit = query.limit,
+        )
+    }
+
+    private fun filtersFor(query: LocalMediaQuery): PageFilters {
+        val unknownDate = query.unknownDateOnly
+        return PageFilters(
+            visibility = when (query.visibility) {
+                LocalMediaVisibility.VISIBLE -> 0
+                LocalMediaVisibility.HIDDEN -> 1
+                LocalMediaVisibility.ALL -> 2
+            },
+            category = query.category?.name,
+            folderMode = when {
+                query.unknownFolderOnly -> 2
+                query.folderId != null -> 1
+                else -> 0
+            },
+            folderId = query.folderId,
+            unknownDateOnly = if (unknownDate) 1 else 0,
+            dateFrom = if (unknownDate) null else query.dateFromMillis,
+            dateTo = if (unknownDate) null else query.dateToMillis,
+            searchPattern = likePattern(query.search),
+        )
+    }
+
+    private fun likePattern(search: String?): String? {
+        val trimmed = search?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val escaped = buildString(trimmed.length + 8) {
+            for (ch in trimmed) {
+                if (ch == '!' || ch == '%' || ch == '_') append('!')
+                append(ch)
+            }
+        }
+        return "%$escaped%"
+    }
+
+    private suspend fun relationsForItems(
+        items: List<LocalMediaItem>,
+    ): Map<LocalMediaId, LocalBackupRelation> {
+        if (items.isEmpty()) return emptyMap()
+        val backupsByLocalId = database.remoteBackupDao()
+            .getByLocalMediaIds(items.map { it.id.value })
+            .map { it.toModel() }
+            .groupBy { it.localMediaId }
+        return items.associate { item ->
+            val associated = backupsByLocalId[item.id].orEmpty()
+            item.id to CopyRelationshipPolicy.relationFor(item, associated)
+        }
+    }
+
+    private companion object {
+        const val TABLE_LOCAL_MEDIA = "local_media"
+        const val TABLE_REMOTE_BACKUPS = "remote_backups"
     }
 }
 
