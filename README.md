@@ -5,7 +5,7 @@ Backup Gallery — browse and retrieve media that FCG has verified as backed up 
 Telegram backup is optional and user-controlled. FCG is intended to preserve original file content and must never report an item as backed up until remote success has been confirmed and a usable retrieval reference has been saved. Local copies and remote backups are separate; deleting one must not silently delete the other.
 FCG is a new gallery product. Reference projects may be studied for engineering ideas, but their code, architecture, licensing and suitability must be evaluated before reuse. The FCG interface is to be designed independently.
 Project status
-Current stage: Phase 1 — Backend foundations implemented (2026-12-22) for Phase 2 handoff.
+Current stage: Phase 2 — the P2.1 local-first frontend increment is implemented on branch `p2.1-implementation` (2026-12-22); automated app verification and physical-device validation are pending. The Phase 1 backend foundations remain in place.
 The repository contains the tested Phase 1 backend: permission-aware local media catalogue, Room v1 persistence, durable backup/restore/reconciliation/deletion queue and orchestration, resumable archive reconstruction, baseline security/logging/auth-gate contracts, WorkManager integration, a provider-neutral Telegram gateway contract, and a live TDLib adapter in `:core:telegram-tdlib`.
 The product owner's 2026-12-22 instruction approved the Phase 1 engineering decisions and directed completion and delivery to `main`. `PRD.md` remains unmodified at Version 1.0 draft for owner review; requirements or decisions marked OPEN DECISION, REQUIRES VALIDATION, or PROPOSED remain open product decisions. Telegram API terms compliance for a specialised gallery/backup user-account client remains a release/platform risk to resolve before distribution.
 The live TDLib adapter is selected only when a private build supplies both `FCG_TELEGRAM_API_ID` and `FCG_TELEGRAM_API_HASH` through the build environment. When they are absent, the app builds fail-closed and makes no Telegram network calls. Credential values must never be committed, logged or pasted into reports; an API hash embedded in a distributed APK is extractable and is not a user secret. The TDLib database key and user session are protected with the Android Keystore-backed secret store.
@@ -15,7 +15,7 @@ Phase 1 — Backend: investigate feasibility and references, agree the architect
 Phase 2 — Frontend: build the complete FCG gallery interface as its own product.
 Phase 3 — Security: perform the dedicated security review, hardening, remediation and verification. Baseline security and privacy work is required in every phase, not postponed until Phase 3.
 Separate Final Check: verify end-to-end PRD acceptance, security, engineering quality, builds, CI and real-device behavior after all three phases.
-Phase 2 and Phase 3 have not been started; do not begin them without explicit owner authorization.
+Phase 2 P2.2/P2.3 (Backup Gallery, backup setup/queue, restore, remote viewing) and Phase 3 have not been started; do not begin them without explicit owner authorization.
 Start here
 Read the controlling documents before doing project work:
 PRD.md — product requirements and acceptance criteria; product source of truth once approved.
