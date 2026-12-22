@@ -512,7 +512,6 @@ class BackupOrchestrator(
                     val restoredLocal = writeResult.localItem.copy(
                         accessState = com.fcg.core.model.LocalAccessState.ACCESSIBLE,
                         permissionState = com.fcg.core.model.MediaPermissionState.FULL,
-                        hidden = false,
                         sizeBytes = staged.bytesRead,
                         sha256 = staged.sha256,
                         hashState = HashState.COMPUTED,
@@ -524,24 +523,30 @@ class BackupOrchestrator(
                         if (!isLeaseOwnedByWorker(current, completeNow) || current.state != WorkState.VERIFYING) {
                             throw LeaseLostException()
                         }
-                        val existingLocal = localDao.getById(restoredLocal.id.value)
-                        if (existingLocal == null) {
-                            localDao.insert(restoredLocal.toEntity())
-                        } else {
-                            localDao.update(restoredLocal.toEntity())
-                        }
-                        restoreDao.insert(
-                            RestoreRecordEntity(
-                                id = "rr_${current.id.value}",
-                                workItemId = current.id.value,
-                                remoteBackupId = remote.id.value,
-                                destinationId = destinationId.value,
-                                targetLocationRef = targetRef,
-                                localMediaId = restoredLocal.id.value,
-                                targetIdentity = writeResult.targetIdentity,
-                                restoredAtMillis = writeNow,
-                            ),
+                        val existingLocal = localDao.getById(restoredLocal.id.value)?.toModel()
+                        val mergedLocal = restoredLocal.copy(
+                            // Hiding is a local visibility choice; restore/adoption must not reveal a
+                            // previously hidden catalogue item or overwrite its hidden state.
+                            hidden = existingLocal?.hidden ?: restoredLocal.hidden,
                         )
+                        if (existingLocal == null) {
+                            localDao.insert(mergedLocal.toEntity())
+                        } else {
+                            localDao.update(mergedLocal.toEntity())
+                        }
+                        val restoreRecord = RestoreRecordEntity(
+                            id = "rr_${current.id.value}",
+                            workItemId = current.id.value,
+                            remoteBackupId = remote.id.value,
+                            destinationId = destinationId.value,
+                            targetLocationRef = targetRef,
+                            localMediaId = mergedLocal.id.value,
+                            targetIdentity = writeResult.targetIdentity,
+                            restoredAtMillis = writeNow,
+                        )
+                        if (restoreDao.insertIgnore(restoreRecord) == -1L) {
+                            restoreDao.update(restoreRecord)
+                        }
                         backupDao.linkLocalMediaIfUnlinked(remote.id.value, restoredLocal.id.value)
                         val transition = WorkStateMachine.transition(
                             item = current,

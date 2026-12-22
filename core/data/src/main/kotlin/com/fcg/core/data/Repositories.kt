@@ -244,6 +244,11 @@ class DestinationRepository(
             return DestinationSelectionValidation.denied(error.safeDetail ?: error.category.userMessage)
         }
         val verified = (verifiedResult as GatewayResult.Success).value
+        if (verified.id != destinationId) {
+            return DestinationSelectionValidation.denied(
+                "Gateway verified a different destination identity than requested",
+            )
+        }
         val validation = DestinationSelectionPolicy.validate(
             kind = verified.kind,
             membershipConfirmed = verified.membershipConfirmed,
@@ -389,22 +394,25 @@ class RemoteBackupRepository(
 
     suspend fun markRemoteUnavailable(backupId: RemoteBackupId, nowMillis: Long = timeProvider.nowMillis()): RemoteBackupRecord? {
         val existing = dao.getById(backupId.value) ?: return null
-        val updated = existing.toModel().markRemoteUnavailable(nowMillis)
-        dao.update(updated.toEntity())
+        val current = existing.toModel()
+        val updated = current.markRemoteUnavailable(nowMillis)
+        if (updated != current) dao.update(updated.toEntity())
         return updated
     }
 
     suspend fun markRemoteVerified(backupId: RemoteBackupId, nowMillis: Long = timeProvider.nowMillis()): RemoteBackupRecord? {
         val existing = dao.getById(backupId.value) ?: return null
-        val updated = existing.toModel().markRemoteVerified(nowMillis)
-        dao.update(updated.toEntity())
+        val current = existing.toModel()
+        val updated = current.markRemoteVerified(nowMillis)
+        if (updated != current) dao.update(updated.toEntity())
         return updated
     }
 
     suspend fun markDeletedRemote(backupId: RemoteBackupId, nowMillis: Long = timeProvider.nowMillis()): RemoteBackupRecord? {
         val existing = dao.getById(backupId.value) ?: return null
-        val updated = existing.toModel().markDeletedRemote(nowMillis)
-        dao.update(updated.toEntity())
+        val current = existing.toModel()
+        val updated = current.markDeletedRemote(nowMillis)
+        if (updated != current) dao.update(updated.toEntity())
         return updated
     }
 }
@@ -535,62 +543,90 @@ class BackupQueueRepository(
         if (item.sizeBytes != null && item.sizeBytes != fingerprint.sizeBytes) {
             return UploadEnqueueResult.Rejected(ErrorCategory.LOCAL_SOURCE_CHANGED, "Original size changed")
         }
-        if (!destination.canAcceptNewWork) {
-            return UploadEnqueueResult.Rejected(
-                ErrorCategory.DESTINATION_UNAVAILABLE,
-                "Destination is not active and verified for new backups",
-            )
-        }
-        if (explicitNewVersionNonce.isNullOrBlank()) {
-            val existingBackups = backupDao.getBySourceIdentity(item.sourceIdentity, destination.id.value)
-                .map { it.toModel() }
-            val duplicates = database.remoteBackupDao().getConfirmed().map { it.toModel() }
-                .filter { it.destinationId == destination.id && it.status == RemoteBackupStatus.CONFIRMED }
-            val allCandidates = (existingBackups + duplicates).distinctBy { it.id }
-            val match = allCandidates.firstOrNull { backup ->
-                backup.originalSha256?.equals(fingerprintSha, ignoreCase = true) == true &&
-                    backup.originalSizeBytes == fingerprint.sizeBytes &&
-                    (backup.sourceIdentity == null || backup.sourceIdentity == item.sourceIdentity)
-            }
-            if (match != null) {
-                return UploadEnqueueResult.AlreadyBackedUp(match)
-            }
-        }
         val idempotencyKey = IdempotencyKeys.upload(destination.id, fingerprint, explicitNewVersionNonce)
-        val workId = StableIds.workItemId(idempotencyKey)
-        val newBackupId = StableIds.remoteBackupId("upload|$idempotencyKey")
-        val now = timeProvider.nowMillis()
-        val candidate = WorkItem(
-            id = workId,
-            operation = WorkOperation.UPLOAD,
-            provenance = provenance,
-            localMediaId = item.id,
-            newRemoteBackupId = newBackupId,
-            destinationId = destination.id,
-            state = WorkState.QUEUED,
-            attemptCount = 0,
-            totalBytes = fingerprint.sizeBytes,
-            networkPolicy = networkPolicy,
-            chargingOnly = chargingOnly,
-            idempotencyKey = idempotencyKey,
-            clientToken = "fcg-upload-" + StableIds.sha256Hex(idempotencyKey),
-            createdAtMillis = now,
-            updatedAtMillis = now,
-        )
         return database.withTransaction {
-            val existingByKey = workDao.getByIdempotencyKey(idempotencyKey)
-            if (existingByKey != null) {
-                UploadEnqueueResult.Enqueued(existingByKey.toModel(), created = false)
-            } else {
-                val inserted = workDao.insertIgnore(candidate.toEntity())
-                if (inserted == -1L) {
-                    val raced = workDao.getByIdempotencyKey(idempotencyKey)
-                        ?: error("Work item insert was ignored without an existing row")
-                    UploadEnqueueResult.Enqueued(raced.toModel(), created = false)
-                } else {
-                    UploadEnqueueResult.Enqueued(candidate, created = true)
+            val persistedDestination = destinationDao.getById(destination.id.value)?.toModel()
+                ?: return@withTransaction UploadEnqueueResult.Rejected(
+                    ErrorCategory.DESTINATION_UNAVAILABLE,
+                    "Destination was not found in the local store",
+                )
+            if (!matchesPersistedDestinationSelection(destination, persistedDestination)) {
+                return@withTransaction UploadEnqueueResult.Rejected(
+                    ErrorCategory.DESTINATION_UNAVAILABLE,
+                    "Destination details changed; refresh and select the destination again",
+                )
+            }
+            if (!persistedDestination.canAcceptNewWork) {
+                return@withTransaction UploadEnqueueResult.Rejected(
+                    ErrorCategory.DESTINATION_UNAVAILABLE,
+                    "Destination is not active and verified for new backups",
+                )
+            }
+            if (explicitNewVersionNonce.isNullOrBlank()) {
+                val match = backupDao.getConfirmed().map { it.toModel() }.firstOrNull { backup ->
+                    backup.destinationId == persistedDestination.id &&
+                        backup.status == RemoteBackupStatus.CONFIRMED &&
+                        backup.originalSha256?.equals(fingerprintSha, ignoreCase = true) == true &&
+                        backup.originalSizeBytes == fingerprint.sizeBytes &&
+                        (backup.sourceIdentity == null || backup.sourceIdentity == item.sourceIdentity)
+                }
+                if (match != null) {
+                    return@withTransaction UploadEnqueueResult.AlreadyBackedUp(match)
                 }
             }
+            val resolved = resolveOrCreateWorkInTransaction(
+                baseKey = idempotencyKey,
+                classify = { existing ->
+                    when (existing.state) {
+                        WorkState.CANCELLED -> ExistingWorkDisposition.REISSUE
+                        WorkState.CONFIRMED -> {
+                            val backup = existing.newRemoteBackupId
+                                ?.let { backupDao.getById(it.value)?.toModel() }
+                            if (backup != null &&
+                                backup.status == RemoteBackupStatus.CONFIRMED &&
+                                backup.destinationId == persistedDestination.id
+                            ) {
+                                ExistingWorkDisposition.REUSE
+                            } else {
+                                ExistingWorkDisposition.REISSUE
+                            }
+                        }
+                        WorkState.FAILED,
+                        WorkState.LOCAL_MISSING,
+                        WorkState.AUTH_REQUIRED,
+                        -> ExistingWorkDisposition.REVIVE
+                        else -> ExistingWorkDisposition.REUSE
+                    }
+                },
+                createCandidate = { resolvedKey, reissuedFrom ->
+                    val now = timeProvider.nowMillis()
+                    WorkItem(
+                        id = StableIds.workItemId(resolvedKey),
+                        operation = WorkOperation.UPLOAD,
+                        provenance = provenance,
+                        localMediaId = item.id,
+                        newRemoteBackupId = StableIds.remoteBackupId("upload|$resolvedKey"),
+                        destinationId = persistedDestination.id,
+                        state = WorkState.QUEUED,
+                        attemptCount = 0,
+                        totalBytes = fingerprint.sizeBytes,
+                        networkPolicy = networkPolicy,
+                        chargingOnly = chargingOnly,
+                        idempotencyKey = resolvedKey,
+                        // A cancelled attempt with no confirmed record must keep its client token so
+                        // an already-created remote copy is reconciled. A replacement for an
+                        // unavailable/deleted backup starts a fresh token to avoid reference collision.
+                        clientToken = if (reissuedFrom?.state == WorkState.CANCELLED) {
+                            reissuedFrom.clientToken
+                        } else {
+                            "fcg-upload-" + StableIds.sha256Hex(resolvedKey)
+                        },
+                        createdAtMillis = now,
+                        updatedAtMillis = now,
+                    )
+                },
+            )
+            UploadEnqueueResult.Enqueued(resolved.first, created = resolved.second)
         }
     }
 
@@ -624,41 +660,32 @@ class BackupQueueRepository(
             targetLocationRef = targetLocationRef,
             explicitDuplicateNonce = if (explicitDuplicateRequested) explicitDuplicateNonce else null,
         )
-        val workId = com.fcg.core.model.WorkItemId(StableIds.restoreJobId(key).value)
-        val now = timeProvider.nowMillis()
-        val candidate = WorkItem(
-            id = workId,
-            operation = WorkOperation.RESTORE,
-            provenance = WorkProvenance.RESTORE,
-            remoteBackupId = remoteBackupId,
-            destinationId = backup.destinationId,
-            state = WorkState.QUEUED,
-            attemptCount = 0,
-            totalBytes = backup.originalSizeBytes,
-            networkPolicy = networkPolicy,
-            chargingOnly = chargingOnly,
-            idempotencyKey = key,
-            clientToken = "fcg-restore-" + StableIds.sha256Hex(key),
-            createdAtMillis = now,
-            updatedAtMillis = now,
-            restoreTargetLocationRef = targetLocationRef,
-            explicitDuplicateRequested = explicitDuplicateRequested,
+        val resolved = resolveOrCreateWork(
+            baseKey = key,
+            classify = ::defaultExistingWorkDisposition,
+            createCandidate = { resolvedKey, _ ->
+                val now = timeProvider.nowMillis()
+                WorkItem(
+                    id = WorkItemId(StableIds.restoreJobId(resolvedKey).value),
+                    operation = WorkOperation.RESTORE,
+                    provenance = WorkProvenance.RESTORE,
+                    remoteBackupId = remoteBackupId,
+                    destinationId = backup.destinationId,
+                    state = WorkState.QUEUED,
+                    attemptCount = 0,
+                    totalBytes = backup.originalSizeBytes,
+                    networkPolicy = networkPolicy,
+                    chargingOnly = chargingOnly,
+                    idempotencyKey = resolvedKey,
+                    clientToken = "fcg-restore-" + StableIds.sha256Hex(resolvedKey),
+                    createdAtMillis = now,
+                    updatedAtMillis = now,
+                    restoreTargetLocationRef = targetLocationRef,
+                    explicitDuplicateRequested = explicitDuplicateRequested,
+                )
+            },
         )
-        return database.withTransaction {
-            val existingByKey = workDao.getByIdempotencyKey(key)
-            if (existingByKey != null) {
-                RestoreEnqueueResult.Enqueued(existingByKey.toModel(), created = false)
-            } else {
-                val inserted = workDao.insertIgnore(candidate.toEntity())
-                if (inserted == -1L) {
-                    val raced = workDao.getByIdempotencyKey(key)
-                        ?: error("Restore work insert was ignored without an existing row")
-                    RestoreEnqueueResult.Enqueued(raced.toModel(), created = false)
-                } else {
-                    RestoreEnqueueResult.Enqueued(candidate, created = true)
-                }
-            }
-        }
+        return RestoreEnqueueResult.Enqueued(resolved.first, created = resolved.second)
     }
 
     /**
@@ -691,24 +718,29 @@ class BackupQueueRepository(
         destinationDao.getById(destinationId.value)
             ?: return VerifyRemoteEnqueueResult.Rejected(ErrorCategory.DESTINATION_UNAVAILABLE, "Destination was not found")
         val key = IdempotencyKeys.verifyRemote(remoteBackupId, destinationId, requestNonce)
-        val now = timeProvider.nowMillis()
-        val candidate = WorkItem(
-            id = WorkItemId(StableIds.workItemId(key).value),
-            operation = WorkOperation.VERIFY_REMOTE,
-            provenance = WorkProvenance.VERIFY,
-            remoteBackupId = remoteBackupId,
-            destinationId = destinationId,
-            state = WorkState.QUEUED,
-            attemptCount = 0,
-            networkPolicy = networkPolicy,
-            chargingOnly = chargingOnly,
-            idempotencyKey = key,
-            clientToken = "fcg-verify-remote-" + StableIds.sha256Hex(key),
-            createdAtMillis = now,
-            updatedAtMillis = now,
+        val resolved = resolveOrCreateWork(
+            baseKey = key,
+            classify = ::defaultExistingWorkDisposition,
+            createCandidate = { resolvedKey, _ ->
+                val now = timeProvider.nowMillis()
+                WorkItem(
+                    id = WorkItemId(StableIds.workItemId(resolvedKey).value),
+                    operation = WorkOperation.VERIFY_REMOTE,
+                    provenance = WorkProvenance.VERIFY,
+                    remoteBackupId = remoteBackupId,
+                    destinationId = destinationId,
+                    state = WorkState.QUEUED,
+                    attemptCount = 0,
+                    networkPolicy = networkPolicy,
+                    chargingOnly = chargingOnly,
+                    idempotencyKey = resolvedKey,
+                    clientToken = "fcg-verify-remote-" + StableIds.sha256Hex(resolvedKey),
+                    createdAtMillis = now,
+                    updatedAtMillis = now,
+                )
+            },
         )
-        val (work, created) = insertOrGetWork(candidate)
-        return VerifyRemoteEnqueueResult.Enqueued(work, created)
+        return VerifyRemoteEnqueueResult.Enqueued(resolved.first, resolved.second)
     }
 
     /**
@@ -738,24 +770,46 @@ class BackupQueueRepository(
             )
         }
         val key = IdempotencyKeys.deleteRemote(remoteBackupId, destinationId)
-        val now = timeProvider.nowMillis()
-        val candidate = WorkItem(
-            id = WorkItemId(StableIds.workItemId(key).value),
-            operation = WorkOperation.DELETE_REMOTE,
-            provenance = WorkProvenance.DELETE,
-            remoteBackupId = remoteBackupId,
-            destinationId = destinationId,
-            state = WorkState.QUEUED,
-            attemptCount = 0,
-            networkPolicy = networkPolicy,
-            chargingOnly = chargingOnly,
-            idempotencyKey = key,
-            clientToken = "fcg-delete-remote-" + StableIds.sha256Hex(key),
-            createdAtMillis = now,
-            updatedAtMillis = now,
+        val resolved = resolveOrCreateWork(
+            baseKey = key,
+            classify = { existing ->
+                when (existing.state) {
+                    WorkState.CANCELLED -> ExistingWorkDisposition.REISSUE
+                    WorkState.FAILED,
+                    WorkState.LOCAL_MISSING,
+                    WorkState.AUTH_REQUIRED,
+                    -> ExistingWorkDisposition.REVIVE
+                    WorkState.COMPLETED -> {
+                        val current = backupDao.getById(remoteBackupId.value)?.toModel()
+                        if (current?.status == RemoteBackupStatus.DELETED_REMOTE) {
+                            ExistingWorkDisposition.REUSE
+                        } else {
+                            ExistingWorkDisposition.REISSUE
+                        }
+                    }
+                    else -> ExistingWorkDisposition.REUSE
+                }
+            },
+            createCandidate = { resolvedKey, _ ->
+                val now = timeProvider.nowMillis()
+                WorkItem(
+                    id = WorkItemId(StableIds.workItemId(resolvedKey).value),
+                    operation = WorkOperation.DELETE_REMOTE,
+                    provenance = WorkProvenance.DELETE,
+                    remoteBackupId = remoteBackupId,
+                    destinationId = destinationId,
+                    state = WorkState.QUEUED,
+                    attemptCount = 0,
+                    networkPolicy = networkPolicy,
+                    chargingOnly = chargingOnly,
+                    idempotencyKey = resolvedKey,
+                    clientToken = "fcg-delete-remote-" + StableIds.sha256Hex(resolvedKey),
+                    createdAtMillis = now,
+                    updatedAtMillis = now,
+                )
+            },
         )
-        val (work, created) = insertOrGetWork(candidate)
-        return DeleteRemoteEnqueueResult.Enqueued(work, created)
+        return DeleteRemoteEnqueueResult.Enqueued(resolved.first, resolved.second)
     }
 
     /**
@@ -772,41 +826,112 @@ class BackupQueueRepository(
         destinationDao.getById(destinationId.value)
             ?: return ReconcileEnqueueResult.Rejected(ErrorCategory.DESTINATION_UNAVAILABLE, "Destination was not found")
         val key = IdempotencyKeys.reconcile(destinationId, requestNonce)
-        val now = timeProvider.nowMillis()
-        val candidate = WorkItem(
-            id = WorkItemId(StableIds.workItemId(key).value),
-            operation = WorkOperation.RECONCILE,
-            provenance = WorkProvenance.RECONCILE,
-            destinationId = destinationId,
-            state = WorkState.QUEUED,
-            attemptCount = 0,
-            networkPolicy = networkPolicy,
-            chargingOnly = chargingOnly,
-            idempotencyKey = key,
-            clientToken = "fcg-reconcile-" + StableIds.sha256Hex(key),
-            createdAtMillis = now,
-            updatedAtMillis = now,
+        val resolved = resolveOrCreateWork(
+            baseKey = key,
+            classify = ::defaultExistingWorkDisposition,
+            createCandidate = { resolvedKey, _ ->
+                val now = timeProvider.nowMillis()
+                WorkItem(
+                    id = WorkItemId(StableIds.workItemId(resolvedKey).value),
+                    operation = WorkOperation.RECONCILE,
+                    provenance = WorkProvenance.RECONCILE,
+                    destinationId = destinationId,
+                    state = WorkState.QUEUED,
+                    attemptCount = 0,
+                    networkPolicy = networkPolicy,
+                    chargingOnly = chargingOnly,
+                    idempotencyKey = resolvedKey,
+                    clientToken = "fcg-reconcile-" + StableIds.sha256Hex(resolvedKey),
+                    createdAtMillis = now,
+                    updatedAtMillis = now,
+                )
+            },
         )
-        val (work, created) = insertOrGetWork(candidate)
-        return ReconcileEnqueueResult.Enqueued(work, created)
+        return ReconcileEnqueueResult.Enqueued(resolved.first, resolved.second)
     }
 
-    private suspend fun insertOrGetWork(candidate: WorkItem): Pair<WorkItem, Boolean> =
-        database.withTransaction {
-            val existingByKey = workDao.getByIdempotencyKey(candidate.idempotencyKey)
-            if (existingByKey != null) {
-                existingByKey.toModel() to false
-            } else {
-                val inserted = workDao.insertIgnore(candidate.toEntity())
-                if (inserted == -1L) {
-                    val raced = workDao.getByIdempotencyKey(candidate.idempotencyKey)
-                        ?: error("Work item insert was ignored without an existing row")
-                    raced.toModel() to false
-                } else {
-                    candidate to true
+    private enum class ExistingWorkDisposition {
+        /** Same logical request is already represented; return it without duplicating work. */
+        REUSE,
+        /** Unsuccessful/needs-action work can be retried in place, preserving tokens/attempt history. */
+        REVIVE,
+        /** A cancelled or stale successful request is immutable; create the next deterministic generation. */
+        REISSUE,
+    }
+
+    private fun defaultExistingWorkDisposition(existing: WorkItem): ExistingWorkDisposition =
+        when (existing.state) {
+            WorkState.CANCELLED -> ExistingWorkDisposition.REISSUE
+            WorkState.FAILED,
+            WorkState.LOCAL_MISSING,
+            WorkState.AUTH_REQUIRED,
+            -> ExistingWorkDisposition.REVIVE
+            else -> ExistingWorkDisposition.REUSE
+        }
+
+    private fun matchesPersistedDestinationSelection(
+        selected: BackupDestination,
+        persisted: BackupDestination,
+    ): Boolean = selected.id == persisted.id &&
+        selected.provider == persisted.provider &&
+        selected.accountRef == persisted.accountRef &&
+        selected.kind == persisted.kind &&
+        selected.remotePeerId == persisted.remotePeerId
+
+    private fun reissuedIdempotencyKey(baseKey: String, previousWorkId: WorkItemId): String =
+        "$baseKey|reissue|${StableIds.sha256Hex(previousWorkId.value)}"
+
+    private suspend fun resolveOrCreateWork(
+        baseKey: String,
+        classify: suspend (WorkItem) -> ExistingWorkDisposition,
+        createCandidate: (idempotencyKey: String, reissuedFrom: WorkItem?) -> WorkItem,
+    ): Pair<WorkItem, Boolean> = database.withTransaction {
+        resolveOrCreateWorkInTransaction(baseKey, classify, createCandidate)
+    }
+
+    private suspend fun resolveOrCreateWorkInTransaction(
+        baseKey: String,
+        classify: suspend (WorkItem) -> ExistingWorkDisposition,
+        createCandidate: (idempotencyKey: String, reissuedFrom: WorkItem?) -> WorkItem,
+    ): Pair<WorkItem, Boolean> {
+        var key = baseKey
+        var existing = workDao.getByIdempotencyKey(key)?.toModel()
+        var reissuedFrom: WorkItem? = null
+        var generations = 0
+        while (existing != null) {
+            check(generations++ < 64) { "Work reissue chain exceeded the supported bound" }
+            when (classify(existing)) {
+                ExistingWorkDisposition.REUSE -> return existing to false
+                ExistingWorkDisposition.REVIVE -> {
+                    val now = timeProvider.nowMillis()
+                    val revived = when (
+                        val result = WorkStateMachine.transition(existing, WorkState.QUEUED, now)
+                    ) {
+                        is TransitionResult.Accepted -> result.item.copy(
+                            attemptCount = 0,
+                            progressBytes = 0L,
+                        )
+                        is TransitionResult.Rejected -> error(result.reason)
+                    }
+                    workDao.update(revived.toEntity())
+                    return revived to false
+                }
+                ExistingWorkDisposition.REISSUE -> {
+                    reissuedFrom = existing
+                    key = reissuedIdempotencyKey(baseKey, existing.id)
+                    existing = workDao.getByIdempotencyKey(key)?.toModel()
                 }
             }
         }
+        val candidate = createCandidate(key, reissuedFrom)
+        val inserted = workDao.insertIgnore(candidate.toEntity())
+        if (inserted == -1L) {
+            val raced = workDao.getByIdempotencyKey(key)?.toModel()
+                ?: error("Work item insert was ignored without an existing row")
+            return raced to false
+        }
+        return candidate to true
+    }
 
     /**
      * Explicit queue support classification. All five [WorkOperation] values have enqueue APIs

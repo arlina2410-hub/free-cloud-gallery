@@ -161,11 +161,35 @@ Tables:
 - `BackupQueueRepository.operationSupport` exposes the explicit queue-support classification; all
   five defined operation kinds report supported, and future operation kinds must add explicit
   enqueue/handler/evidence support rather than being silently accepted as executable work.
+- Upload duplicate prevention suppresses only against a `CONFIRMED` remote backup on the persisted
+  selected destination with matching SHA-256, size and source identity; `REMOTE_UNAVAILABLE` or
+  `DELETED_REMOTE` records never block a fresh upload. Upload enqueue re-reads the persisted
+  destination inside the transaction and rejects missing, stale, forged or inactive selections
+  before mutating work. Destination verification also rejects a gateway-returned identity that
+  differs from the requested destination.
+- Terminal and cancelled work re-request behavior is explicit: successful terminal work is reused
+  (no duplicate implicit work), cancelled work is reissued under a deterministic generation key
+  while leaving the cancelled record immutable, and retryable failures
+  (`FAILED`/`LOCAL_MISSING`/`AUTH_REQUIRED`) are revived in place with attempt/progress reset while
+  preserving client tokens and queue history. Explicit verify/reconcile `requestNonce` and explicit
+  restore duplicate nonce still create deliberate follow-up work. A reissued upload inheriting a
+  `CANCELLED` attempt keeps that attempt's client token so a remote copy created just before
+  cancellation is reconciled instead of uploaded twice; replacing a `CONFIRMED` backup that became
+  unavailable/deleted uses a fresh generation token so the new remote item does not collide with
+  the retained historical reference.
+- `DELETED_REMOTE` is a terminal remote status: model and repository mutations never revive it to
+  `CONFIRMED` or overwrite it as `REMOTE_UNAVAILABLE`, preserving deletion history and local media.
+- Archive scans and destination reconciliation require the destination to exist in the persisted
+  destination table; missing destinations fail/return `DESTINATION_UNAVAILABLE` without gateway
+  calls.
 - Ambiguous uploads reconcile through `findByClientToken`; if a matching remote item exists it is
   verified and recorded instead of uploaded again. Restore downloads are verified against the
   confirmed remote record (SHA-256 and byte count where available), then published; a retry after
   publication-before-database crash adopts an exact-byte verified same-name published file without
-  duplicate rows or byte changes, while mismatches fail closed as conflicts.
+  duplicate rows or byte changes, while mismatches fail closed as conflicts. Adoption preserves an
+  existing local row's `hidden` state, and restore-record completion uses the deterministic
+  per-work record id idempotently (updating a pre-existing record for that same work) instead of
+  aborting on crash retry.
 - `ArchiveReconstructionService` scans a destination page by page, persists progress and resumes
   from the saved page token, detects repeated page tokens and persists `FAILED` instead of looping,
   reconstructs Backup Gallery records from FCG markers, preserves cloud-only entries, and

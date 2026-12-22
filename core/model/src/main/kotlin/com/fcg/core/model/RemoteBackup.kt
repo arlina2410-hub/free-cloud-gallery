@@ -86,21 +86,42 @@ data class RemoteBackupRecord(
     /** Remove association with a local record without touching the remote copy. */
     fun detachFromLocal(): RemoteBackupRecord = copy(localMediaId = null)
 
-    fun markRemoteUnavailable(nowMillis: Long): RemoteBackupRecord = copy(
-        status = RemoteBackupStatus.REMOTE_UNAVAILABLE,
-        lastVerifiedAtMillis = nowMillis,
-    )
+    /**
+     * DELETED_REMOTE is terminal: a remote copy confirmed deleted by the gateway must never be
+     * silently revived in the Backup Gallery or overwritten with a later availability result.
+     */
+    fun canChangeRemoteStatus(): Boolean = status != RemoteBackupStatus.DELETED_REMOTE
 
-    fun markRemoteVerified(nowMillis: Long): RemoteBackupRecord = copy(
-        status = RemoteBackupStatus.CONFIRMED,
-        confirmedAtMillis = confirmedAtMillis ?: nowMillis,
-        lastVerifiedAtMillis = nowMillis,
-    )
+    fun markRemoteUnavailable(nowMillis: Long): RemoteBackupRecord =
+        if (!canChangeRemoteStatus()) {
+            this
+        } else {
+            copy(
+                status = RemoteBackupStatus.REMOTE_UNAVAILABLE,
+                lastVerifiedAtMillis = nowMillis,
+            )
+        }
 
-    fun markDeletedRemote(nowMillis: Long): RemoteBackupRecord = copy(
-        status = RemoteBackupStatus.DELETED_REMOTE,
-        lastVerifiedAtMillis = nowMillis,
-    )
+    fun markRemoteVerified(nowMillis: Long): RemoteBackupRecord =
+        if (!canChangeRemoteStatus()) {
+            this
+        } else {
+            copy(
+                status = RemoteBackupStatus.CONFIRMED,
+                confirmedAtMillis = confirmedAtMillis ?: nowMillis,
+                lastVerifiedAtMillis = nowMillis,
+            )
+        }
+
+    fun markDeletedRemote(nowMillis: Long): RemoteBackupRecord =
+        if (status == RemoteBackupStatus.DELETED_REMOTE) {
+            this
+        } else {
+            copy(
+                status = RemoteBackupStatus.DELETED_REMOTE,
+                lastVerifiedAtMillis = nowMillis,
+            )
+        }
 }
 
 /** Only confirmed remote backups are allowed in Backup Gallery queries. */

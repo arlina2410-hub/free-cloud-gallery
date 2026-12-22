@@ -89,6 +89,28 @@ class IntegrityAndCopySemanticsTest {
     }
 
     @Test
+    fun deletedRemoteStatusIsTerminalAndCannotBeRevived() {
+        val confirmed = backup()
+        val unavailable = confirmed.markRemoteUnavailable(now + 1)
+        assertThat(unavailable.status).isEqualTo(RemoteBackupStatus.REMOTE_UNAVAILABLE)
+        assertThat(unavailable.lastVerifiedAtMillis).isEqualTo(now + 1)
+        val reverified = unavailable.markRemoteVerified(now + 2)
+        assertThat(reverified.status).isEqualTo(RemoteBackupStatus.CONFIRMED)
+        assertThat(reverified.confirmedAtMillis).isEqualTo(now)
+        assertThat(reverified.lastVerifiedAtMillis).isEqualTo(now + 2)
+
+        val deleted = reverified.markDeletedRemote(now + 3)
+        assertThat(deleted.status).isEqualTo(RemoteBackupStatus.DELETED_REMOTE)
+        assertThat(deleted.lastVerifiedAtMillis).isEqualTo(now + 3)
+        assertThat(deleted.canChangeRemoteStatus()).isFalse()
+        assertThat(deleted.markRemoteVerified(now + 4)).isSameInstanceAs(deleted)
+        assertThat(deleted.markRemoteUnavailable(now + 5)).isSameInstanceAs(deleted)
+        assertThat(deleted.markDeletedRemote(now + 6)).isSameInstanceAs(deleted)
+        assertThat(CopyRelationshipPolicy.markRemoteDeleted(deleted.id, listOf(deleted), now + 7).single())
+            .isSameInstanceAs(deleted)
+    }
+
+    @Test
     fun localChangedDetectedBySizeDateOrHashAndRelationIsReported() {
         val remote = backup(size = 100, modified = 50)
         assertThat(CopyRelationshipPolicy.localChangedSinceBackup(local(size = 100, modified = 50), remote)).isFalse()

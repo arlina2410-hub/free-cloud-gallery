@@ -230,6 +230,13 @@ interface RestoreRecordDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(entity: RestoreRecordEntity)
 
+    /** Deterministic per-work record ids make completion retry safe without duplicating history. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(entity: RestoreRecordEntity): Long
+
+    @Update
+    suspend fun update(entity: RestoreRecordEntity)
+
     @Query(
         "SELECT * FROM restore_records WHERE remoteBackupId = :remoteBackupId AND targetLocationRef = :targetLocationRef ORDER BY restoredAtMillis DESC LIMIT 1",
     )

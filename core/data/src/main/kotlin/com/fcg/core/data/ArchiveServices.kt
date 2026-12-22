@@ -47,6 +47,7 @@ class ArchiveReconstructionService(
 ) {
     private val scanDao = database.archiveScanDao()
     private val backupDao = database.remoteBackupDao()
+    private val destinationDao = database.destinationDao()
     private val scanRepository = ArchiveScanRepository(database)
 
     data class ScanOutcome(
@@ -99,6 +100,22 @@ class ArchiveReconstructionService(
     }
 
     private suspend fun runScan(start: ArchiveScanRecord): ScanOutcome {
+        if (destinationDao.getById(start.destinationId.value) == null) {
+            val now = timeProvider.nowMillis()
+            val current = scanDao.getById(start.id.value)?.toModel() ?: start
+            val error = GatewayError(
+                category = ErrorCategory.DESTINATION_UNAVAILABLE,
+                safeDetail = "Archive scan destination was not found",
+            )
+            val failed = current.copy(
+                state = ArchiveScanState.FAILED,
+                lastErrorCategory = error.category,
+                redactedDetail = Redactor.redact(error.safeDetail ?: error.category.userMessage),
+                updatedAtMillis = now,
+            )
+            scanRepository.save(failed)
+            return ScanOutcome(failed, error)
+        }
         var pageToken: String? = start.nextPageToken
         val requestedPageTokens = HashSet<String>()
         while (true) {
@@ -281,6 +298,17 @@ class ArchiveReconstructionService(
      * External deletion marks records REMOTE_UNAVAILABLE while preserving local files and records.
      */
     suspend fun reconcileRemoteAvailability(destinationId: DestinationId): ReconciliationOutcome {
+        if (destinationDao.getById(destinationId.value) == null) {
+            return ReconciliationOutcome(
+                checked = 0,
+                markedUnavailable = 0,
+                markedAvailableAgain = 0,
+                error = GatewayError(
+                    category = ErrorCategory.DESTINATION_UNAVAILABLE,
+                    safeDetail = "Reconciliation destination was not found",
+                ),
+            )
+        }
         val check = checkRemoteAvailability(destinationId)
         if (check.error != null) {
             return ReconciliationOutcome(

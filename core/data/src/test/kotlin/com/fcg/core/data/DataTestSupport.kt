@@ -303,6 +303,7 @@ class HookedTelegramGateway(
     var beforeFindByClientToken: (suspend () -> Unit)? = null
     var beforeDownloadOriginal: (suspend () -> Unit)? = null
     var afterDownloadOriginal: (suspend () -> Unit)? = null
+    var verifyDestinationAction: (suspend (DestinationId) -> GatewayResult<BackupDestination>?)? = null
     var beforeDeleteRemote: (suspend () -> Unit)? = null
     var afterDeleteRemote: (suspend () -> Unit)? = null
     var deleteRemoteAction: (suspend (com.fcg.core.model.RemoteReference) -> GatewayResult<Unit>?)? = null
@@ -332,7 +333,8 @@ class HookedTelegramGateway(
     override suspend fun listDestinations(): GatewayResult<List<BackupDestination>> = delegate.listDestinations()
 
     override suspend fun verifyDestination(destinationId: DestinationId): GatewayResult<BackupDestination> =
-        delegate.verifyDestination(destinationId)
+        verifyDestinationAction?.invoke(destinationId)
+            ?: delegate.verifyDestination(destinationId)
 
     override suspend fun uploadOriginal(
         request: RemoteUploadRequest,

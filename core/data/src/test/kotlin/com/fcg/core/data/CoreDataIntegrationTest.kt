@@ -2,6 +2,7 @@ package com.fcg.core.data
 
 import com.fcg.core.database.ArchiveScanState
 import com.fcg.core.database.FcgDatabase
+import com.fcg.core.database.RestoreRecordEntity
 import com.fcg.core.database.toEntity
 import com.fcg.core.database.toModel
 import com.fcg.core.model.ArchiveMarkerCodec
@@ -20,6 +21,7 @@ import com.fcg.core.model.RemoteBackupId
 import com.fcg.core.model.RemoteBackupStatus
 import com.fcg.core.model.RestoreWriteRequest
 import com.fcg.core.model.RestoreWriteResult
+import com.fcg.core.model.SourceFingerprint
 import com.fcg.core.model.TimeProvider
 import com.fcg.core.model.WorkItem
 import com.fcg.core.model.WorkItemId
@@ -500,6 +502,10 @@ class CoreDataIntegrationTest {
         assertThat(f.gateway.storedItemCount()).isEqualTo(3)
 
         val freshDb = openDatabase().also { databases += it }
+        val freshDestinations = DestinationRepository(freshDb, f.gateway, f.clock)
+        assertThat(freshDestinations.refreshFromGateway())
+            .isInstanceOf(GatewayResult.Success::class.java)
+        assertThat(freshDestinations.selectActiveDestination(f.destination.id).selectable).isTrue()
         val freshArchives = ArchiveReconstructionService(freshDb, f.gateway, f.clock)
         val freshBackups = RemoteBackupRepository(freshDb, f.clock)
         val freshScans = ArchiveScanRepository(freshDb)
@@ -1486,7 +1492,8 @@ class CoreDataIntegrationTest {
 
     @Test
     fun archiveScanPersistsFailureOnRepeatedPageToken() = runTest {
-        val f = Fixture(registerDestination = false)
+        val f = Fixture()
+        f.setupDestination()
         val hooked = HookedTelegramGateway(f.gateway)
         var enumerateCalls = 0
         hooked.enumerateAction = { _, pageToken ->
@@ -1707,5 +1714,490 @@ class CoreDataIntegrationTest {
         assertThat(stored.lastErrorCategory).isEqualTo(ErrorCategory.NETWORK_POLICY_BLOCKED)
         assertThat(stored.leaseOwner).isNotNull()
         assertThat(stored.leaseExpiresAtMillis).isEqualTo(f.clock.now + 10 * 60 * 1000L)
+    }
+
+    @Test
+    fun deletedOrUnavailableBackupsDoNotSuppressNewUploads() = runTest {
+        val f = Fixture()
+        val bytesA = "unavailable backup payload".toByteArray()
+        val bytesB = "deleted backup payload".toByteArray()
+        val localA = testLocalItem(id = "local-re-a", size = bytesA.size.toLong(), now = f.clock.now)
+        val localB = testLocalItem(id = "local-re-b", size = bytesB.size.toLong(), now = f.clock.now)
+        f.seedLocal(localA to bytesA, localB to bytesB)
+        f.setupDestination()
+        val backupA = f.uploadConfirmed(localA, bytesA)
+        val backupB = f.uploadConfirmed(localB, bytesB)
+
+        f.remoteRepo.markRemoteUnavailable(backupA.id, f.clock.now + 1)
+        val deletedB = f.remoteDeleteService.deleteRemoteExplicitly(backupB.id)
+        assertThat(deletedB).isInstanceOf(RemoteDeleteService.DeleteResult.Deleted::class.java)
+
+        val reuploadA = f.coordinator.queueManualUpload(
+            localMediaId = localA.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        )
+        assertThat(reuploadA).isInstanceOf(UploadEnqueueResult.Enqueued::class.java)
+        val reuploadAEnqueued = reuploadA as UploadEnqueueResult.Enqueued
+        val workA = reuploadAEnqueued.work
+        assertThat(reuploadAEnqueued.created).isTrue()
+        assertThat(workA.newRemoteBackupId).isNotEqualTo(backupA.id)
+
+        val reuploadB = f.coordinator.queueManualUpload(
+            localMediaId = localB.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        assertThat(reuploadB.created).isTrue()
+        assertThat(reuploadB.work.newRemoteBackupId).isNotEqualTo(backupB.id)
+
+        f.orchestrator.pump()
+        assertThat(f.queueRepo.getById(workA.id)!!.state).isEqualTo(WorkState.CONFIRMED)
+        assertThat(f.queueRepo.getById(reuploadB.work.id)!!.state).isEqualTo(WorkState.CONFIRMED)
+        val confirmed = f.remoteRepo.getConfirmed()
+        assertThat(confirmed.map { it.id }).containsExactly(workA.newRemoteBackupId, reuploadB.work.newRemoteBackupId)
+        assertThat(f.remoteRepo.getById(backupA.id)!!.status).isEqualTo(RemoteBackupStatus.REMOTE_UNAVAILABLE)
+        assertThat(f.remoteRepo.getById(backupB.id)!!.status).isEqualTo(RemoteBackupStatus.DELETED_REMOTE)
+    }
+
+    @Test
+    fun cancelledUploadIsReissuedAsNewWorkWithoutDuplicatingConfirmedBackup() = runTest {
+        val f = Fixture()
+        val bytes = "cancelled upload payload".toByteArray()
+        val local = testLocalItem(id = "local-cancel-up", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val first = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        assertThat(f.queueRepo.cancel(first.work.id, f.clock.now))
+            .isInstanceOf(WorkControlResult.Updated::class.java)
+
+        val second = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        assertThat(second.created).isTrue()
+        assertThat(second.work.id).isNotEqualTo(first.work.id)
+        assertThat(second.work.state).isEqualTo(WorkState.QUEUED)
+        assertThat(second.work.idempotencyKey).isNotEqualTo(first.work.idempotencyKey)
+        assertThat(f.queueRepo.getById(first.work.id)!!.state).isEqualTo(WorkState.CANCELLED)
+
+        f.orchestrator.pump()
+        assertThat(f.queueRepo.getById(second.work.id)!!.state).isEqualTo(WorkState.CONFIRMED)
+        assertThat(f.remoteRepo.getConfirmed()).hasSize(1)
+        val duplicate = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        )
+        assertThat(duplicate).isInstanceOf(UploadEnqueueResult.AlreadyBackedUp::class.java)
+    }
+
+    @Test
+    fun failedUploadReenqueueRevivesSameRequestAndReconcilesRemoteCopy() = runTest {
+        val f = Fixture()
+        val bytes = "failed upload revive payload".toByteArray()
+        val local = testLocalItem(id = "local-revive-up", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val first = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        f.gateway.tamperNextUploadReceiptSha = true
+        f.orchestrator.pump()
+        assertThat(f.queueRepo.getById(first.work.id)!!.state).isEqualTo(WorkState.FAILED)
+        assertThat(f.remoteRepo.getAll()).isEmpty()
+        assertThat(f.gateway.storedUploadCount).isEqualTo(1)
+
+        val requeued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        assertThat(requeued.created).isFalse()
+        assertThat(requeued.work.id).isEqualTo(first.work.id)
+        assertThat(requeued.work.clientToken).isEqualTo(first.work.clientToken)
+        assertThat(requeued.work.state).isEqualTo(WorkState.QUEUED)
+        assertThat(requeued.work.attemptCount).isEqualTo(0)
+
+        f.orchestrator.pump()
+        assertThat(f.queueRepo.getById(first.work.id)!!.state).isEqualTo(WorkState.CONFIRMED)
+        assertThat(f.gateway.storedUploadCount).isEqualTo(1)
+        assertThat(f.remoteRepo.getConfirmed()).hasSize(1)
+    }
+
+    @Test
+    fun cancelledRestoreAndDeleteAreReissuedWhileLocalAndRemoteCopiesStayIndependent() = runTest {
+        val f = Fixture()
+        val bytesA = "restore cancel payload".toByteArray()
+        val bytesB = "delete cancel payload".toByteArray()
+        val localA = testLocalItem(id = "local-cancel-res", name = "res.jpg", size = bytesA.size.toLong(), now = f.clock.now)
+        val localB = testLocalItem(id = "local-cancel-del", name = "del.jpg", size = bytesB.size.toLong(), now = f.clock.now)
+        f.seedLocal(localA to bytesA, localB to bytesB)
+        f.setupDestination()
+        val backupA = f.uploadConfirmed(localA, bytesA)
+        val backupB = f.uploadConfirmed(localB, bytesB)
+        f.localRepo.removeLocalCatalogueEntry(localA.id)
+        val target = "mediastore:images:Download/FCG"
+
+        val restoreFirst = f.coordinator.queueRestore(
+            remoteBackupId = backupA.id,
+            targetLocationRef = target,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as RestoreEnqueueResult.Enqueued
+        assertThat(f.queueRepo.cancel(restoreFirst.work.id, f.clock.now))
+            .isInstanceOf(WorkControlResult.Updated::class.java)
+        val restoreSecond = f.coordinator.queueRestore(
+            remoteBackupId = backupA.id,
+            targetLocationRef = target,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as RestoreEnqueueResult.Enqueued
+        assertThat(restoreSecond.created).isTrue()
+        assertThat(restoreSecond.work.id).isNotEqualTo(restoreFirst.work.id)
+        f.orchestrator.pump()
+        assertThat(f.queueRepo.getById(restoreSecond.work.id)!!.state).isEqualTo(WorkState.COMPLETED)
+        assertThat(f.queueRepo.getById(restoreFirst.work.id)!!.state).isEqualTo(WorkState.CANCELLED)
+        assertThat(f.content.restoredFiles).hasSize(1)
+
+        val deleteFirst = f.coordinator.queueDeleteRemote(
+            remoteBackupId = backupB.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as DeleteRemoteEnqueueResult.Enqueued
+        assertThat(f.queueRepo.cancel(deleteFirst.work.id, f.clock.now))
+            .isInstanceOf(WorkControlResult.Updated::class.java)
+        val deleteSecond = f.coordinator.queueDeleteRemote(
+            remoteBackupId = backupB.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as DeleteRemoteEnqueueResult.Enqueued
+        assertThat(deleteSecond.created).isTrue()
+        assertThat(deleteSecond.work.id).isNotEqualTo(deleteFirst.work.id)
+        f.orchestrator.pump()
+        assertThat(f.queueRepo.getById(deleteSecond.work.id)!!.state).isEqualTo(WorkState.COMPLETED)
+        assertThat(f.remoteRepo.getById(backupB.id)!!.status).isEqualTo(RemoteBackupStatus.DELETED_REMOTE)
+        assertThat(f.localRepo.getById(localB.id)).isNotNull()
+        assertThat(f.content.files[localB.id.value]!!.present).isTrue()
+    }
+
+    @Test
+    fun uploadEnqueueRejectsStaleInactiveUnknownAndMismatchedDestinations() = runTest {
+        val f = Fixture()
+        val bytes = "stale destination payload".toByteArray()
+        val local = testLocalItem(id = "local-stale-dst", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        val active = f.setupDestination()
+        val fingerprint = SourceFingerprint(local.sourceIdentity, sha256(bytes), bytes.size.toLong())
+
+        f.db.destinationDao().upsert(active.copy(activeForNewWork = false).toEntity())
+        val staleActive = active.copy(activeForNewWork = true)
+        val inactiveRejected = f.queueRepo.enqueueManualUpload(
+            item = local,
+            destination = staleActive,
+            fingerprint = fingerprint,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        )
+        assertThat((inactiveRejected as UploadEnqueueResult.Rejected).category)
+            .isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
+        assertThat(f.queueRepo.getAll()).isEmpty()
+
+        val unknownDestination = staleActive.copy(id = DestinationId("dst_unknown"), remotePeerId = "peer-unknown")
+        val unknownRejected = f.queueRepo.enqueueManualUpload(
+            item = local,
+            destination = unknownDestination,
+            fingerprint = fingerprint,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        )
+        val unknownResult = unknownRejected as UploadEnqueueResult.Rejected
+        assertThat(unknownResult.category).isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
+        assertThat(f.queueRepo.getAll()).isEmpty()
+
+        f.db.destinationDao().upsert(active.toEntity())
+        val mismatchedPeer = active.copy(remotePeerId = "forged-peer")
+        val mismatchRejected = f.queueRepo.enqueueManualUpload(
+            item = local,
+            destination = mismatchedPeer,
+            fingerprint = fingerprint,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        )
+        val mismatchResult = mismatchRejected as UploadEnqueueResult.Rejected
+        assertThat(mismatchResult.category).isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
+        assertThat(mismatchResult.detail).contains("changed")
+        assertThat(f.queueRepo.getAll()).isEmpty()
+    }
+
+    @Test
+    fun destinationSelectionRejectsMismatchedVerifiedIdentity() = runTest {
+        val f = Fixture()
+        val hooked = HookedTelegramGateway(f.gateway)
+        hooked.verifyDestinationAction = {
+            GatewayResult.Success(f.destination.copy(id = DestinationId("dst_other_identity")))
+        }
+        val repository = DestinationRepository(f.db, hooked, f.clock)
+        val validation = repository.selectActiveDestination(f.destination.id)
+        assertThat(validation.selectable).isFalse()
+        assertThat(validation.reason).contains("different destination identity")
+        assertThat(repository.getAll()).isEmpty()
+        assertThat(repository.getActive()).isNull()
+    }
+
+    @Test
+    fun archiveScanAndReconcileRejectMissingDestinationWithoutGatewayCall() = runTest {
+        val f = Fixture(registerDestination = false)
+        val hooked = HookedTelegramGateway(f.gateway)
+        var enumerateCalls = 0
+        hooked.enumerateAction = { _, _ ->
+            enumerateCalls++
+            GatewayResult.Success(ArchivePage(items = emptyList(), nextPageToken = null))
+        }
+        val service = ArchiveReconstructionService(f.db, hooked, f.clock)
+        val missing = DestinationId("dst_missing_scan")
+
+        val outcome = service.scanDestination(missing)
+        assertThat(outcome.error?.category).isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
+        assertThat(outcome.scan.state).isEqualTo(ArchiveScanState.FAILED)
+        assertThat(outcome.scan.lastErrorCategory).isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
+        assertThat(outcome.scan.pagesScanned).isEqualTo(0)
+        assertThat(enumerateCalls).isEqualTo(0)
+
+        val resumed = service.resumeScan(outcome.scan.id)!!
+        assertThat(resumed.error?.category).isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
+        assertThat(resumed.scan.state).isEqualTo(ArchiveScanState.FAILED)
+        assertThat(enumerateCalls).isEqualTo(0)
+
+        val reconciliation = service.reconcileRemoteAvailability(missing)
+        assertThat(reconciliation.error?.category).isEqualTo(ErrorCategory.DESTINATION_UNAVAILABLE)
+        assertThat(reconciliation.checked).isEqualTo(0)
+        assertThat(reconciliation.markedUnavailable).isEqualTo(0)
+        assertThat(reconciliation.markedAvailableAgain).isEqualTo(0)
+    }
+
+    @Test
+    fun remoteStatusRepositoryNeverRevivesDeletedRemoteRecord() = runTest {
+        val f = Fixture()
+        val bytes = "deleted terminal payload".toByteArray()
+        val local = testLocalItem(id = "local-term", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+        val deleted = f.remoteRepo.markDeletedRemote(backup.id, f.clock.now + 1)!!
+        assertThat(deleted.status).isEqualTo(RemoteBackupStatus.DELETED_REMOTE)
+        assertThat(deleted.lastVerifiedAtMillis).isEqualTo(f.clock.now + 1)
+
+        val afterVerify = f.remoteRepo.markRemoteVerified(backup.id, f.clock.now + 2)!!
+        assertThat(afterVerify.status).isEqualTo(RemoteBackupStatus.DELETED_REMOTE)
+        assertThat(afterVerify.lastVerifiedAtMillis).isEqualTo(f.clock.now + 1)
+        val afterUnavailable = f.remoteRepo.markRemoteUnavailable(backup.id, f.clock.now + 3)!!
+        assertThat(afterUnavailable.status).isEqualTo(RemoteBackupStatus.DELETED_REMOTE)
+        assertThat(afterUnavailable.lastVerifiedAtMillis).isEqualTo(f.clock.now + 1)
+        val afterDeleteAgain = f.remoteRepo.markDeletedRemote(backup.id, f.clock.now + 4)!!
+        assertThat(afterDeleteAgain).isEqualTo(deleted)
+        assertThat(f.remoteRepo.getConfirmed()).isEmpty()
+        assertThat(f.localRepo.getById(local.id)).isNotNull()
+    }
+
+    @Test
+    fun restoreAdoptionPreservesExistingHiddenCatalogueState() = runTest {
+        val f = Fixture()
+        val bytes = "hidden restore adoption bytes".toByteArray()
+        val local = testLocalItem(id = "local-hidden-adopt", name = "hidden.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+        f.localRepo.removeLocalCatalogueEntry(local.id)
+        val target = "mediastore:images:Download/FCG"
+
+        val priorPublish = f.content.writeRestoredFile(
+            RestoreWriteRequest(
+                remoteBackupId = backup.id,
+                targetLocationRef = target,
+                originalDisplayName = backup.originalDisplayName,
+                mimeType = backup.originalMimeType,
+                expectedSizeBytes = backup.originalSizeBytes,
+                expectedSha256 = backup.originalSha256 ?: sha256(bytes),
+                explicitDuplicateRequested = false,
+                nowMillis = f.clock.now - 5_000,
+                content = ByteArrayInputStream(bytes),
+            ),
+        ) as RestoreWriteResult.Written
+        f.seedLocal(priorPublish.localItem.copy(hidden = true) to bytes)
+        assertThat(f.localRepo.getById(priorPublish.localItem.id)!!.hidden).isTrue()
+
+        val enqueued = f.coordinator.queueRestore(
+            remoteBackupId = backup.id,
+            targetLocationRef = target,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as RestoreEnqueueResult.Enqueued
+        f.orchestrator.pump()
+
+        assertThat(f.queueRepo.getById(enqueued.work.id)!!.state).isEqualTo(WorkState.COMPLETED)
+        val adopted = f.localRepo.getById(priorPublish.localItem.id)!!
+        assertThat(adopted.hidden).isTrue()
+        assertThat(adopted.sha256).isEqualTo(sha256(bytes))
+        assertThat(f.remoteRepo.getById(backup.id)!!.localMediaId).isEqualTo(priorPublish.localItem.id)
+        assertThat(f.content.restoredFiles).hasSize(1)
+    }
+
+    @Test
+    fun restoreCompletionToleratesPreExistingDeterministicRestoreRecord() = runTest {
+        val f = Fixture()
+        val bytes = "restore record collision bytes".toByteArray()
+        val local = testLocalItem(id = "local-rec-dup", name = "dup.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+        f.localRepo.removeLocalCatalogueEntry(local.id)
+        val target = "mediastore:images:Download/FCG"
+        val enqueued = f.coordinator.queueRestore(
+            remoteBackupId = backup.id,
+            targetLocationRef = target,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+            explicitDuplicateRequested = true,
+            explicitDuplicateNonce = "retry-after-crash-record",
+        ) as RestoreEnqueueResult.Enqueued
+        f.db.restoreRecordDao().insert(
+            RestoreRecordEntity(
+                id = "rr_${enqueued.work.id.value}",
+                workItemId = enqueued.work.id.value,
+                remoteBackupId = backup.id.value,
+                destinationId = backup.destinationId.value,
+                targetLocationRef = target,
+                localMediaId = "pre-existing-local",
+                targetIdentity = "pre-existing-target",
+                restoredAtMillis = f.clock.now - 1_000,
+            ),
+        )
+
+        f.orchestrator.pump()
+
+        assertThat(f.queueRepo.getById(enqueued.work.id)!!.state).isEqualTo(WorkState.COMPLETED)
+        val records = f.restoreHistory.getByWorkItem(enqueued.work.id)
+        assertThat(records).hasSize(1)
+        assertThat(records.single().id).isEqualTo("rr_${enqueued.work.id.value}")
+        val linkedLocalId = f.remoteRepo.getById(backup.id)!!.localMediaId
+        assertThat(linkedLocalId).isNotNull()
+        assertThat(records.single().localMediaId).isEqualTo(linkedLocalId)
+    }
+
+    @Test
+    fun cancelledVerifyAndReconcileAreReissuedWithoutDuplicateRemoteEffects() = runTest {
+        val f = Fixture()
+        val bytes = "cancelled remote ops payload".toByteArray()
+        val local = testLocalItem(id = "local-cancel-ro", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+        val backup = f.uploadConfirmed(local, bytes)
+        val uploadsBefore = f.gateway.storedUploadCount
+        val deletesBefore = f.gateway.deleteCallCount
+
+        val verifyFirst = f.coordinator.queueVerifyRemote(
+            remoteBackupId = backup.id,
+            destinationId = backup.destinationId,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as VerifyRemoteEnqueueResult.Enqueued
+        assertThat(f.queueRepo.cancel(verifyFirst.work.id, f.clock.now))
+            .isInstanceOf(WorkControlResult.Updated::class.java)
+        val verifySecond = f.coordinator.queueVerifyRemote(
+            remoteBackupId = backup.id,
+            destinationId = backup.destinationId,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as VerifyRemoteEnqueueResult.Enqueued
+        assertThat(verifySecond.created).isTrue()
+        assertThat(verifySecond.work.id).isNotEqualTo(verifyFirst.work.id)
+        assertThat(verifySecond.work.idempotencyKey).isNotEqualTo(verifyFirst.work.idempotencyKey)
+
+        val reconcileFirst = f.coordinator.queueReconcile(
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as ReconcileEnqueueResult.Enqueued
+        assertThat(f.queueRepo.cancel(reconcileFirst.work.id, f.clock.now))
+            .isInstanceOf(WorkControlResult.Updated::class.java)
+        val reconcileSecond = f.coordinator.queueReconcile(
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as ReconcileEnqueueResult.Enqueued
+        assertThat(reconcileSecond.created).isTrue()
+        assertThat(reconcileSecond.work.id).isNotEqualTo(reconcileFirst.work.id)
+
+        assertThat(f.queueRepo.getById(verifyFirst.work.id)!!.state).isEqualTo(WorkState.CANCELLED)
+        assertThat(f.queueRepo.getById(reconcileFirst.work.id)!!.state).isEqualTo(WorkState.CANCELLED)
+        f.orchestrator.pump()
+        assertThat(f.queueRepo.getById(verifySecond.work.id)!!.state).isEqualTo(WorkState.COMPLETED)
+        assertThat(f.queueRepo.getById(reconcileSecond.work.id)!!.state).isEqualTo(WorkState.COMPLETED)
+        assertThat(f.remoteRepo.getById(backup.id)!!.status).isEqualTo(RemoteBackupStatus.CONFIRMED)
+        assertThat(f.gateway.storedUploadCount).isEqualTo(uploadsBefore)
+        assertThat(f.gateway.deleteCallCount).isEqualTo(deletesBefore)
+        assertThat(f.content.files[local.id.value]!!.present).isTrue()
+    }
+
+    @Test
+    fun cancelledUploadAfterRemoteSuccessReconcilesRemoteCopyWithoutDuplicating() = runTest {
+        val f = Fixture()
+        val bytes = "cancel during upload bytes".toByteArray()
+        val local = testLocalItem(id = "local-cancel-inflight", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        f.setupDestination()
+
+        val first = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        val hooked = HookedTelegramGateway(f.gateway)
+        var cancelled = false
+        hooked.afterUploadOriginal = {
+            if (!cancelled) {
+                cancelled = true
+                f.queueRepo.cancel(first.work.id, f.clock.now)
+            }
+        }
+        BackupOrchestrator(f.db, hooked, f.content, f.conditions, f.clock, f.queueRepo).pump()
+        assertThat(f.queueRepo.getById(first.work.id)!!.state).isEqualTo(WorkState.CANCELLED)
+        assertThat(f.gateway.storedUploadCount).isEqualTo(1)
+        assertThat(f.remoteRepo.getAll()).isEmpty()
+
+        val reissued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = f.destination.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        assertThat(reissued.created).isTrue()
+        assertThat(reissued.work.id).isNotEqualTo(first.work.id)
+        assertThat(reissued.work.clientToken).isEqualTo(first.work.clientToken)
+        f.orchestrator.pump()
+
+        assertThat(f.queueRepo.getById(reissued.work.id)!!.state).isEqualTo(WorkState.CONFIRMED)
+        assertThat(f.gateway.storedUploadCount).isEqualTo(1)
+        val confirmed = f.remoteRepo.getConfirmed()
+        assertThat(confirmed).hasSize(1)
+        assertThat(confirmed.single().id).isEqualTo(reissued.work.newRemoteBackupId)
+        assertThat(confirmed.single().originalSha256).isEqualTo(sha256(bytes))
+        assertThat(f.localRepo.getById(local.id)).isNotNull()
     }
 }
