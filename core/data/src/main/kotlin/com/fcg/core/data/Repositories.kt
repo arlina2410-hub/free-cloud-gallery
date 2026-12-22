@@ -87,8 +87,8 @@ class LocalMediaRepository(
         var updated = 0
         var markedMissing = 0
         for (item in result.items) {
-            seenIds += item.id.value
             val existing = dao.getBySourceIdentity(sourceKind, item.sourceIdentity)
+            seenIds += existing?.id ?: item.id.value
             if (existing == null) {
                 dao.insert(
                     item.copy(

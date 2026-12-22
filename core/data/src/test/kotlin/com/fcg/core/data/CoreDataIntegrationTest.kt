@@ -587,6 +587,42 @@ class CoreDataIntegrationTest {
     }
 
     @Test
+    fun localDiscoveryMarksPersistedRowSeenWhenIncomingIdDiffers() = runTest {
+        val f = Fixture(registerDestination = false)
+        val bytes = "same media".toByteArray()
+        val original = testLocalItem(id = "local-canonical", name = "same.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(original to bytes)
+        assertThat(f.localRepo.setHidden(original.id, true)!!.hidden).isTrue()
+
+        val incoming = testLocalItem(id = "local-changed", name = "same.jpg", size = bytes.size.toLong(), now = f.clock.now)
+            .copy(
+                sourceKind = original.sourceKind,
+                sourceIdentity = original.sourceIdentity,
+                accessState = LocalAccessState.ACCESSIBLE,
+            )
+        val summary = f.localRepo.applyDiscovery(
+            sourceKind = LocalSourceKind.MEDIASTORE,
+            result = discoveryOf(listOf(incoming), permission = MediaPermissionState.FULL, now = f.clock.now + 1_000),
+            fullScan = true,
+            nowMillis = f.clock.now + 1_000,
+        )
+        assertThat(summary.added).isEqualTo(0)
+        assertThat(summary.updated).isEqualTo(1)
+        assertThat(summary.markedMissing).isEqualTo(0)
+
+        val all = f.localRepo.getAll()
+        assertThat(all).hasSize(1)
+        val persisted = all.single()
+        assertThat(persisted.id.value).isEqualTo("local-canonical")
+        assertThat(persisted.sourceIdentity).isEqualTo(original.sourceIdentity)
+        assertThat(persisted.hidden).isTrue()
+        assertThat(persisted.accessState).isEqualTo(LocalAccessState.ACCESSIBLE)
+        assertThat(persisted.permissionState).isEqualTo(MediaPermissionState.FULL)
+        assertThat(persisted.lastIndexedAtMillis).isEqualTo(f.clock.now + 1_000)
+        assertThat(f.localRepo.getById(com.fcg.core.model.LocalMediaId("local-changed"))).isNull()
+    }
+
+    @Test
     fun automaticBackupRulesRequireExplicitConfirmationAndRespectExclusions() = runTest {
         val f = Fixture()
         val visibleBytes = "automatic rule photo".toByteArray()
