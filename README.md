@@ -15,7 +15,7 @@ Phase 1 — Backend: investigate feasibility and references, agree the architect
 Phase 2 — Frontend: build the complete FCG gallery interface as its own product.
 Phase 3 — Security: perform the dedicated security review, hardening, remediation and verification. Baseline security and privacy work is required in every phase, not postponed until Phase 3.
 Separate Final Check: verify end-to-end PRD acceptance, security, engineering quality, builds, CI and real-device behavior after all three phases.
-Phase 2 P2.2 (Backup Gallery, Telegram setup, backup rules/manual backup, queue, restore, remote viewer/cache, archive recovery, settings cache controls) is implemented on branch `p2.2-implementation` and awaits automated/device verification completion and owner review; P2.3, Phase 3 and the Final Check have not been started and require explicit owner authorization.
+Phase 2 P2.2 (Backup Gallery, Telegram setup, backup rules/manual backup, queue, restore, remote viewer/cache, archive recovery, settings cache controls) is implemented on branch `p2.2-implementation`; local automated verification passed (347 tests, lint 0 errors, debug APK assembled), while physical-device validation, live Telegram validation, GitHub Actions CI and owner review remain pending; P2.3, Phase 3 and the Final Check have not been started and require explicit owner authorization.
 Start here
 Read the controlling documents before doing project work:
 PRD.md — product requirements and acceptance criteria; product source of truth once approved.
