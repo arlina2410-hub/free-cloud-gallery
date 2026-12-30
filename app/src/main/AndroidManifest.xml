@@ -11,6 +11,9 @@
     <!-- Required to evaluate persisted network constraints before any backup/restore transfer. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- Device-lock authentication for the separate Backup Gallery (platform BiometricPrompt). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
     <!--
         The live TDLib adapter needs outbound HTTPS/WSS to Telegram. It is inactive unless the
         private build supplied valid application credentials; local-gallery operation does not use it.

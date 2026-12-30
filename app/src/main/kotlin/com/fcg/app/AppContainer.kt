@@ -1,9 +1,12 @@
 package com.fcg.app
 
+import android.app.Activity
 import android.content.Context
 import android.os.Build
 import android.util.Log
 import com.fcg.core.data.ArchiveReconstructionService
+import com.fcg.core.data.ArchiveScanRepository
+import com.fcg.core.data.AutoBackupIngestionService
 import com.fcg.core.data.BackupCoordinator
 import com.fcg.core.data.BackupOrchestrator
 import com.fcg.core.data.BackupQueueRepository
@@ -11,10 +14,13 @@ import com.fcg.core.data.BackupRuleRepository
 import com.fcg.core.data.DestinationRepository
 import com.fcg.core.data.LocalMediaRepository
 import com.fcg.core.data.RemoteBackupRepository
+import com.fcg.core.data.RemoteMediaCache
 import com.fcg.core.data.RemoteDeleteService
 import com.fcg.core.data.RestoreHistoryRepository
 import com.fcg.core.database.FcgDatabase
 import com.fcg.app.platform.AndroidShareService
+import com.fcg.app.platform.BackupAuthController
+import com.fcg.app.platform.BiometricPromptLocalAuthProvider
 import com.fcg.app.platform.LocalDeleteCoordinator
 import com.fcg.app.platform.UiPreferences
 import com.fcg.core.media.AndroidLocalContentAccess
@@ -57,7 +63,10 @@ private object AndroidLogSink : LogSink {
  * selects the live TDLib gateway only when valid build-time Telegram application credentials are
  * present. Without them the app remains fail-closed and performs no network calls.
  */
-class AppContainer(context: Context) {
+class AppContainer(
+    context: Context,
+    private val activityProvider: () -> Activity? = { null },
+) {
     private val appContext = context.applicationContext
 
     val timeProvider: TimeProvider = TimeProvider { System.currentTimeMillis() }
@@ -129,12 +138,38 @@ class AppContainer(context: Context) {
     )
 
     val archiveReconstructionService = ArchiveReconstructionService(database, gateway, timeProvider)
+    val archiveScanRepository = ArchiveScanRepository(database)
     val remoteDeleteService = RemoteDeleteService(database, gateway, timeProvider)
 
-    val localAuthProvider: LocalAuthProvider = FailClosedLocalAuthProvider()
+    /**
+     * Bounded app-private on-demand cache for confirmed remote originals (A3/OD-17 defaults).
+     * Clearing or evicting this cache never deletes remote backups, local catalogue rows or
+     * MediaStore-restored files.
+     */
+    val remoteMediaCache = RemoteMediaCache(
+        gateway = gateway,
+        directory = File(appContext.cacheDir, "remote-media-cache"),
+        timeProvider = timeProvider,
+    )
+
+    val autoBackupIngestionService = AutoBackupIngestionService(
+        localMediaRepository = localMediaRepository,
+        backupRuleRepository = backupRuleRepository,
+        destinationRepository = destinationRepository,
+        backupCoordinator = backupCoordinator,
+        timeProvider = timeProvider,
+    )
+
+    /** Platform strong-biometric/device-credential provider; fails closed without a host Activity. */
+    val localAuthProvider: LocalAuthProvider = BiometricPromptLocalAuthProvider(activityProvider)
 
     val backupGalleryAuthGate = BackupGalleryAuthGate(
         provider = localAuthProvider,
+        timeProvider = timeProvider,
+    )
+
+    val backupAuthController = BackupAuthController(
+        gate = backupGalleryAuthGate,
         timeProvider = timeProvider,
     )
 

@@ -470,6 +470,13 @@ private fun SelectionActionBar(
                     modifier = Modifier.weight(1f),
                 )
                 SelectionActionButton(
+                    icon = FcgIcons.CloudBackup,
+                    label = "Back up",
+                    enabled = enabled,
+                    onClick = { callbacks.onBackupSelected(state.selectedIds) },
+                    modifier = Modifier.weight(1f),
+                )
+                SelectionActionButton(
                     icon = FcgIcons.Delete,
                     label = "Delete local",
                     enabled = enabled,

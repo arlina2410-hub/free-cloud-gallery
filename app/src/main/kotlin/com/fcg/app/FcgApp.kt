@@ -8,6 +8,7 @@ import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -80,10 +81,20 @@ import com.fcg.app.ui.local.LocalGalleryScreen
 import com.fcg.app.ui.local.PhotoViewerScreen
 import com.fcg.app.ui.local.VideoPlayerScreen
 import com.fcg.app.ui.onboarding.OnboardingScreen
+import com.fcg.app.ui.backup.BackupCallbacks
+import com.fcg.app.ui.backup.ManualBackupSheet
+import com.fcg.app.ui.backup.BackupRemoteViewerScreen
+import com.fcg.app.ui.backup.BackupRestoreSheet
+import com.fcg.app.ui.backup.BackupRoute
+import com.fcg.app.ui.backup.BackupScreen
+import com.fcg.app.ui.backup.BackupUiState
+import com.fcg.app.ui.backup.BackupViewModel
 import com.fcg.app.ui.settings.SettingsScreen
+import kotlinx.coroutines.delay
 
 private enum class ShellTab(val label: String, val icon: ImageVector) {
     LOCAL("Local", FcgIcons.Gallery),
+    BACKUP("Backup", FcgIcons.CloudBackup),
     SETTINGS("Settings", FcgIcons.Settings),
 }
 
@@ -96,6 +107,15 @@ fun FcgApp(container: AppContainer) {
     val preferences by container.uiPreferences.state.collectAsStateWithLifecycle()
     val viewModel: GalleryViewModel = viewModel(factory = GalleryViewModel.factory(container))
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val backupViewModel: BackupViewModel = viewModel(factory = BackupViewModel.factory(container))
+    val backupState by backupViewModel.state.collectAsStateWithLifecycle()
+    val backupCallbacks = remember(backupViewModel) { BackupCallbacks.from(backupViewModel) }
+    var backupSurfaceVisible by remember { mutableStateOf(false) }
+    val secureBackupSurface = backupSurfaceVisible ||
+        backupState.remoteViewer != null ||
+        backupState.restorePlan != null ||
+        backupState.manualBackup != null ||
+        backupState.detailsBackup != null
 
     val systemDark = isSystemInDarkTheme()
     val darkTheme = when (preferences.theme) {
@@ -112,6 +132,24 @@ fun FcgApp(container: AppContainer) {
         WindowCompat.getInsetsController(window, view).apply {
             isAppearanceLightStatusBars = !darkTheme
             isAppearanceLightNavigationBars = !darkTheme
+        }
+    }
+
+    // Remote metadata and confirmed backup surfaces are excluded from screenshots and recents
+    // thumbnails while visible (OD-13 / T07). The flag is cleared when leaving those surfaces.
+    DisposableEffect(activity, secureBackupSurface) {
+        val window = activity?.window
+        if (window != null) {
+            if (secureBackupSurface) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+        onDispose {
+            if (secureBackupSurface) {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
         }
     }
 
@@ -150,10 +188,11 @@ fun FcgApp(container: AppContainer) {
             }
         }
 
-        DisposableEffect(lifecycleOwner, activity) {
+        DisposableEffect(lifecycleOwner, activity, backupViewModel) {
             fun recheck() {
                 animatorScale = readAnimatorScale(context)
                 viewModel.onResume(rationale)
+                backupViewModel.refreshForResume()
             }
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) recheck()
@@ -191,6 +230,7 @@ fun FcgApp(container: AppContainer) {
         val callbacks = GalleryCallbacks.from(viewModel).copy(
             onRequestPermission = requestPermission,
             onOpenSettings = openAppSettings,
+            onBackupSelected = { selectedIds -> backupViewModel.prepareManualBackup(selectedIds) },
         )
 
         val snackbarHostState = remember { SnackbarHostState() }
@@ -203,6 +243,25 @@ fun FcgApp(container: AppContainer) {
                     duration = SnackbarDuration.Short,
                 )
                 viewModel.dismissMessage(message.id)
+            }
+        }
+        val backupMessage = backupState.message
+        LaunchedEffect(backupMessage?.id) {
+            if (backupMessage != null) {
+                snackbarHostState.showSnackbar(
+                    message = backupMessage.text,
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Short,
+                )
+                backupViewModel.dismissMessage(backupMessage.id)
+            }
+        }
+        LaunchedEffect(backupState.gate.isUnlocked) {
+            if (backupState.gate.isUnlocked) {
+                while (true) {
+                    delay(1_000L)
+                    backupViewModel.refreshLocalAuthState()
+                }
             }
         }
 
@@ -236,6 +295,9 @@ fun FcgApp(container: AppContainer) {
                         onSetTheme = container.uiPreferences::setTheme,
                         onSetGridDensity = container.uiPreferences::setGridDensity,
                         onSetReducedMotion = container.uiPreferences::setReducedMotion,
+                        backupState = backupState,
+                        backupCallbacks = backupCallbacks,
+                        onBackupSurfaceChanged = { backupSurfaceVisible = it },
                     )
                 }
             }
@@ -271,6 +333,25 @@ fun FcgApp(container: AppContainer) {
                 )
             }
 
+            backupState.remoteViewer?.let { viewer ->
+                BackupRemoteViewerScreen(
+                    viewer = viewer,
+                    cacheState = backupState.cacheStates[viewer.backupId],
+                    callbacks = backupCallbacks,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            backupState.restorePlan?.let { plan ->
+                BackupRestoreSheet(
+                    plan = plan,
+                    outcomes = backupState.restoreOutcomes,
+                    callbacks = backupCallbacks,
+                )
+            }
+            backupState.manualBackup?.let { plan ->
+                ManualBackupSheet(plan = plan, callbacks = backupCallbacks)
+            }
+
             SnackbarHost(
                 hostState = snackbarHostState,
                 modifier = Modifier
@@ -291,9 +372,20 @@ internal fun AppShell(
     onSetTheme: (com.fcg.app.platform.AppTheme) -> Unit,
     onSetGridDensity: (GridDensity) -> Unit,
     onSetReducedMotion: (com.fcg.app.platform.ReducedMotionMode) -> Unit,
+    backupState: BackupUiState = BackupUiState(),
+    backupCallbacks: BackupCallbacks = BackupCallbacks(),
+    onBackupSurfaceChanged: (Boolean) -> Unit = {},
 ) {
     var tab by rememberSaveable { mutableStateOf(ShellTab.LOCAL) }
+    var backupRouteRequest by remember { mutableStateOf<BackupRoute?>(null) }
     val colors = FcgTheme.colors
+
+    LaunchedEffect(tab) {
+        onBackupSurfaceChanged(tab == ShellTab.BACKUP)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onBackupSurfaceChanged(false) }
+    }
 
     BackHandler(enabled = tab != ShellTab.LOCAL) { tab = ShellTab.LOCAL }
 
@@ -334,11 +426,24 @@ internal fun AppShell(
                             callbacks = callbacks,
                             compactDensity = compactDensity,
                         )
+                        ShellTab.BACKUP -> BackupScreen(
+                            state = backupState,
+                            callbacks = backupCallbacks,
+                            sectionRequest = backupRouteRequest,
+                            onSectionRequestConsumed = { backupRouteRequest = null },
+                        )
                         ShellTab.SETTINGS -> SettingsScreen(
                             preferences = preferences,
                             onSetTheme = onSetTheme,
                             onSetGridDensity = onSetGridDensity,
                             onSetReducedMotion = onSetReducedMotion,
+                            onOpenBackupRoute = { route ->
+                                backupRouteRequest = route
+                                tab = ShellTab.BACKUP
+                            },
+                            cacheUsage = backupState.cacheUsage,
+                            onClearCache = backupCallbacks.onClearRemoteCache,
+                            onRefreshCache = backupCallbacks.onRefreshCacheUsage,
                         )
                     }
                 }

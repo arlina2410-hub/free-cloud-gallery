@@ -21,10 +21,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -50,6 +52,10 @@ import com.fcg.app.platform.UiPreferencesState
 import com.fcg.app.ui.designsystem.FcgDimens
 import com.fcg.app.ui.designsystem.FcgIcons
 import com.fcg.app.ui.designsystem.FcgTheme
+import com.fcg.app.ui.backup.BackupFormatting
+import com.fcg.app.ui.backup.BackupRoute
+import com.fcg.core.data.CacheUsage
+import com.fcg.core.data.RemoteMediaCache
 
 private enum class SettingsPage { HUB, DISPLAY, HELP }
 
@@ -60,6 +66,14 @@ fun SettingsScreen(
     onSetGridDensity: (GridDensity) -> Unit,
     onSetReducedMotion: (ReducedMotionMode) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenBackupRoute: (BackupRoute) -> Unit = {},
+    cacheUsage: CacheUsage = CacheUsage(
+        totalBytes = 0L,
+        maxBytes = RemoteMediaCache.DEFAULT_MAX_CACHE_BYTES,
+        entryCount = 0,
+    ),
+    onClearCache: () -> Unit = {},
+    onRefreshCache: () -> Unit = {},
 ) {
     var page by rememberSaveable { mutableStateOf(SettingsPage.HUB) }
     BackHandler(enabled = page != SettingsPage.HUB) { page = SettingsPage.HUB }
@@ -71,7 +85,13 @@ fun SettingsScreen(
                 title = "Settings",
                 onBack = null,
             ) {
-                SettingsHubContent(onOpenPage = { page = it })
+                SettingsHubContent(
+                    onOpenPage = { page = it },
+                    onOpenBackupRoute = onOpenBackupRoute,
+                    cacheUsage = cacheUsage,
+                    onClearCache = onClearCache,
+                    onRefreshCache = onRefreshCache,
+                )
             }
             SettingsPage.DISPLAY -> SettingsScaffold(
                 title = "Display & accessibility",
@@ -152,7 +172,13 @@ private fun SettingsScaffold(
 }
 
 @Composable
-private fun SettingsHubContent(onOpenPage: (SettingsPage) -> Unit) {
+private fun SettingsHubContent(
+    onOpenPage: (SettingsPage) -> Unit,
+    onOpenBackupRoute: (BackupRoute) -> Unit,
+    cacheUsage: CacheUsage,
+    onClearCache: () -> Unit,
+    onRefreshCache: () -> Unit,
+) {
     val colors = FcgTheme.colors
     Column(
         modifier = Modifier
@@ -180,6 +206,65 @@ private fun SettingsHubContent(onOpenPage: (SettingsPage) -> Unit) {
             onClick = { onOpenPage(SettingsPage.HELP) },
         )
         Spacer(Modifier.size(FcgDimens.xs))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(FcgDimens.xs),
+        ) {
+            Icon(
+                imageVector = FcgIcons.CloudBackup,
+                contentDescription = null,
+                tint = colors.backup,
+                modifier = Modifier.size(FcgDimens.iconSize),
+            )
+            Text(
+                text = "Telegram backup",
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.onSurface,
+                modifier = Modifier.semantics { heading() },
+            )
+        }
+        Text(
+            text = "Telegram backup is optional. No media is uploaded until you connect an account, select a destination, and explicitly back up selected media or confirm an automatic rule.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.onSurfaceMuted,
+        )
+        SettingsLinkRow(
+            icon = FcgIcons.Lock,
+            title = "Connection & account",
+            subtitle = "Connect, reconnect or disconnect Telegram locally",
+            onClick = { onOpenBackupRoute(BackupRoute.CONNECTION) },
+        )
+        SettingsLinkRow(
+            icon = FcgIcons.Folder,
+            title = "Backup destinations",
+            subtitle = "Saved Messages or a private channel you can post to",
+            onClick = { onOpenBackupRoute(BackupRoute.DESTINATIONS) },
+        )
+        SettingsLinkRow(
+            icon = FcgIcons.Check,
+            title = "Backup rules",
+            subtitle = "Folders, categories, network policy and explicit enablement",
+            onClick = { onOpenBackupRoute(BackupRoute.RULES) },
+        )
+        SettingsLinkRow(
+            icon = FcgIcons.Timeline,
+            title = "Queue & status",
+            subtitle = "Pause, resume, retry, cancel and truthful work states",
+            onClick = { onOpenBackupRoute(BackupRoute.QUEUE) },
+        )
+        SettingsLinkRow(
+            icon = FcgIcons.CloudBackup,
+            title = "Backup Gallery",
+            subtitle = "Device-lock protected confirmed remote items, details and restore",
+            onClick = { onOpenBackupRoute(BackupRoute.GALLERY) },
+        )
+        SettingsLinkRow(
+            icon = FcgIcons.Refresh,
+            title = "Recovery & remote deletion",
+            subtitle = "Archive scan, availability checks and explicit remote delete",
+            onClick = { onOpenBackupRoute(BackupRoute.RECOVERY) },
+        )
+
         Surface(
             color = colors.surfaceContainer,
             contentColor = colors.onSurface,
@@ -189,29 +274,41 @@ private fun SettingsHubContent(onOpenPage: (SettingsPage) -> Unit) {
                 modifier = Modifier.fillMaxWidth().padding(FcgDimens.md),
                 verticalArrangement = Arrangement.spacedBy(FcgDimens.xs),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(FcgDimens.xs),
-                ) {
-                    Icon(
-                        imageVector = FcgIcons.CloudBackup,
-                        contentDescription = null,
-                        tint = colors.backup,
-                        modifier = Modifier.size(FcgDimens.iconSize),
-                    )
-                    Text(
-                        text = "Telegram backup",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.onSurface,
-                    )
-                }
                 Text(
-                    text = "Telegram backup is not set up in this build. Connection, destination, rules, queue, Backup Gallery and restore controls are not available yet, and no media is uploaded.",
+                    text = "Remote viewing cache",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.onSurface,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(
+                    text = "${BackupFormatting.formatBytes(cacheUsage.totalBytes)} used of ${BackupFormatting.formatBytes(cacheUsage.maxBytes)} · ${cacheUsage.entryCount} cached item(s)",
                     style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurface,
+                )
+                Text(
+                    text = "Bound app-private cache for originals you explicitly request in the remote viewer. Clearing it never deletes Telegram backups, local media, hidden state or restored files.",
+                    style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceMuted,
                 )
+                Row(horizontalArrangement = Arrangement.spacedBy(FcgDimens.xs)) {
+                    OutlinedButton(
+                        onClick = onRefreshCache,
+                        modifier = Modifier.heightIn(min = FcgDimens.touchTarget),
+                    ) { Text("Refresh usage") }
+                    Button(
+                        onClick = onClearCache,
+                        modifier = Modifier.heightIn(min = FcgDimens.touchTarget),
+                    ) { Text("Clear app cache") }
+                }
             }
         }
+
+        Spacer(Modifier.size(FcgDimens.xs))
+        Text(
+            text = "Local Gallery remains independent of Telegram and works offline. Backup Gallery and recovery require device authentication before showing confirmed remote items.",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceMuted,
+        )
     }
 }
 
@@ -441,15 +538,23 @@ private fun HelpTransparencyContent() {
         )
         HelpSection(
             title = "Telegram backup is optional",
-            body = "This build does not include Telegram sign-in, destination setup, backup rules, a backup queue, the Backup Gallery or restore. No Telegram account is connected and nothing is uploaded. When Telegram backup is added in a later increment, it will use Telegram's API, will require explicit setup by you, and FCG is not affiliated with or endorsed by Telegram. Storage available through Telegram depends on Telegram's service, your account and the chosen destination; FCG promises no total quota.",
+            body = "Telegram backup is optional and controlled by you. When no Telegram application credentials are configured in a build, the connection screen reports Telegram integration unavailable and FCG makes no network request. When configured, connection, destination selection, rules, queue and restore are explicit; FCG is not affiliated with or endorsed by Telegram. Storage available through Telegram depends on Telegram's service, your account and the chosen destination; FCG promises no total quota and never requires Telegram Premium for ordinary operation.",
         )
         HelpSection(
             title = "Separate copies, separate actions",
-            body = "A local file and its Telegram backup are separate copies. Hiding only removes an item from the default Local Gallery view; the file is not deleted and nothing is uploaded. Deleting a local copy removes it from this device and from FCG's local catalogue, while any Telegram backup is unaffected and is not deleted. Remote deletion is not available in this build.",
+            body = "A local file and its Telegram backup are separate copies. Hiding only removes an item from the default Local Gallery view; the file is not deleted and nothing is uploaded. Deleting a local copy removes it from this device and from FCG's local catalogue, while any Telegram backup is unaffected and is not deleted. Deleting a Telegram remote copy is a separate explicit action in the Backup Gallery or Recovery screen, requires destination capability verification and confirmation, and never deletes local files, hidden state, app cache or restored copies.",
         )
         HelpSection(
             title = "How backup status is shown",
-            body = "\"Not backed up\" means no confirmed Telegram backup is associated with the local item. \"Backed up\" can only appear when a confirmed remote record matches the local file. Because Telegram backup is not set up in this build, local items show as not backed up. \"Local file changed\" and \"Backup unavailable\" describe confirmed records that changed locally or whose remote copy is unavailable or deleted.",
+            body = "\"Not backed up\" means no confirmed Telegram backup is associated with the local item. \"Backed up\" appears only when a confirmed remote record is persisted after Telegram accepts the upload and FCG saves the remote reference. Queued, uploading, failed or unconfirmed work never appears in the Backup Gallery. \"Local file changed\" and \"Backup unavailable\" describe confirmed records that changed locally or whose remote copy is unavailable or deleted.",
+        )
+        HelpSection(
+            title = "Backup Gallery protection and cache",
+            body = "Backup Gallery and Recovery start locked and require device screen lock authentication (strong biometric or device credential). They relock when FCG is backgrounded or idle, and remote content is never composed while locked. Remote originals are viewed only after an explicit on-demand download into a bounded app-private cache that verifies size and SHA-256 when available; clearing or evicting the cache never deletes remote backups or restored files.",
+        )
+        HelpSection(
+            title = "Archive recovery",
+            body = "Archive reconstruction can scan a destination's Telegram history to rebuild remote references after a fresh install or lost local database. It reconstructs references from real remote history only, records persisted scan progress that can be resumed, and cannot undo a confirmed remote deletion. Existing confirmed backup timestamps may not be refreshed by a scan.",
         )
         HelpSection(
             title = "Media access",
@@ -461,7 +566,7 @@ private fun HelpTransparencyContent() {
         )
         HelpSection(
             title = "Not included in this build",
-            body = "There is no photo editor, no Local Gallery lock, no cache or storage management, and no Telegram connection, backup, restore or Backup Gallery. Hidden items are managed from the Local Gallery overflow menu. Unsupported features are absent rather than shown as inactive controls.",
+            body = "There is no photo editor, no Local Gallery lock, no backup notifications, no diagnostics/export package and no ads, analytics or telemetry. Hidden items are managed from the Local Gallery overflow menu. Unsupported features are absent rather than shown as inactive controls.",
         )
         HelpSection(
             title = "Privacy",

@@ -14,11 +14,14 @@ import com.fcg.core.work.QueuePumpWorkerFactory
 import okio.Path.Companion.toOkioPath
 
 class FcgApplication : Application(), Configuration.Provider, SingletonImageLoader.Factory {
-    private val containerDelegate = lazy { AppContainer(this) }
+    private val containerDelegate = lazy { AppContainer(this) { currentActivity } }
 
     val container: AppContainer by containerDelegate
 
     private var startedActivities = 0
+
+    @Volatile
+    private var currentActivity: Activity? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -27,14 +30,20 @@ class FcgApplication : Application(), Configuration.Provider, SingletonImageLoad
                 override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
                 override fun onActivityStarted(activity: Activity) {
                     startedActivities++
+                    currentActivity = activity
                 }
 
-                override fun onActivityResumed(activity: Activity) = Unit
+                override fun onActivityResumed(activity: Activity) {
+                    currentActivity = activity
+                }
                 override fun onActivityPaused(activity: Activity) = Unit
                 override fun onActivityStopped(activity: Activity) {
                     startedActivities = (startedActivities - 1).coerceAtLeast(0)
-                    if (startedActivities == 0) {
-                        container.backupGalleryAuthGate.onAppBackgrounded()
+                    if (currentActivity === activity) currentActivity = null
+                    // A configuration change (rotation, theme, size) must not relock the Backup
+                    // Gallery; only a real background transition does (OD-13 / T01).
+                    if (startedActivities == 0 && !activity.isChangingConfigurations) {
+                        container.backupAuthController.onAppBackgrounded()
                     }
                 }
 

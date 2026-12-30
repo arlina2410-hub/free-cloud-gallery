@@ -60,10 +60,12 @@ class ManifestAndLauncherTest {
             Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
             Manifest.permission.INTERNET,
             Manifest.permission.ACCESS_NETWORK_STATE,
+            Manifest.permission.USE_BIOMETRIC,
         )
         assertThat(permissions).doesNotContain(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         assertThat(permissions).doesNotContain(Manifest.permission.MANAGE_EXTERNAL_STORAGE)
         assertThat(permissions).doesNotContain(Manifest.permission.ACCESS_MEDIA_LOCATION)
+        assertThat(permissions).doesNotContain(Manifest.permission.USE_FINGERPRINT)
         assertThat(permissions).doesNotContain("android.permission.POST_NOTIFICATIONS")
         assertThat(permissions).doesNotContain("com.google.android.gms.permission.AD_ID")
 

@@ -46,36 +46,54 @@ class FcgAppShellTest {
     }
 
     @Test
-    fun shellHasOnlyLocalAndSettingsTabsAndNoBackupTab() {
+    fun shellHasLocalBackupAndSettingsTabsWithLockedBackupGalleryByDefault() {
         showShell()
         rule.onNodeWithText("Local").assertExists()
+        rule.onNodeWithText("Backup").assertExists()
         rule.onNodeWithText("Settings").assertExists()
-        assertThat(rule.onAllNodesWithText("Backup").fetchSemanticsNodes()).isEmpty()
-        assertThat(rule.onAllNodesWithText("Backup Gallery").fetchSemanticsNodes()).isEmpty()
         // Local Gallery empty state is shown by default.
         rule.onNodeWithText("No photos or videos found").assertExists()
+
+        rule.onNodeWithText("Backup").performClick()
+        // Backup Gallery defaults to the locked gate and never composes confirmed remote rows.
+        rule.onNodeWithText("Backup Gallery is locked").assertExists()
+        rule.onNodeWithText("Unlock Backup Gallery").assertExists()
+        assertThat(rule.onAllNodesWithText("Confirmed backups").fetchSemanticsNodes()).isEmpty()
+        rule.onNodeWithText("Recovery").assertExists()
 
         rule.onNodeWithText("Settings").performClick()
         rule.onNodeWithText("Local gallery settings").assertExists()
         rule.onNodeWithText("Telegram backup").assertExists()
-        rule.onNodeWithText(
-            "Telegram backup is not set up in this build. Connection, destination, rules, queue, Backup Gallery and restore controls are not available yet, and no media is uploaded.",
-        ).assertExists()
+        rule.onNodeWithText("Backup Gallery").assertExists()
+        rule.onNodeWithText("Recovery & remote deletion").assertExists()
+        rule.onNodeWithText("Remote viewing cache").assertExists()
 
         rule.onNodeWithText("Local").performClick()
         rule.onNodeWithText("No photos or videos found").assertExists()
     }
 
     @Test
+    fun settingsBackupLinkOpensTheRequestedBackupSection() {
+        showShell()
+        rule.onNodeWithText("Settings").performClick()
+        rule.onNodeWithText("Backup rules").performClick()
+        rule.onNodeWithText("Rules").assertExists()
+        rule.onNodeWithText("Automatic backup rules").assertExists()
+    }
+
+    @Test
     @Config(qualifiers = "w840dp-h900dp-xhdpi")
-    fun expandedWidthUsesNavigationRailWithSameTwoTabs() {
+    fun expandedWidthUsesNavigationRailWithSameThreeTabs() {
         showShell()
         rule.onNodeWithText("Local").assertExists()
+        rule.onNodeWithText("Backup").assertExists()
         rule.onNodeWithText("Settings").assertExists()
         val localBounds = rule.onNodeWithText("Local").fetchSemanticsNode().boundsInRoot
+        val backupBounds = rule.onNodeWithText("Backup").fetchSemanticsNode().boundsInRoot
         val settingsBounds = rule.onNodeWithText("Settings").fetchSemanticsNode().boundsInRoot
         // Rail sits at the leading edge instead of a full-width bottom bar.
         assertThat(localBounds.left).isLessThan(200f)
+        assertThat(backupBounds.left).isLessThan(200f)
         assertThat(settingsBounds.left).isLessThan(200f)
         assertThat(localBounds.bottom).isLessThan(400f)
         rule.onNodeWithText("Settings").performClick()
@@ -87,10 +105,13 @@ class FcgAppShellTest {
     fun compactWidthUsesBottomBarAcrossWidth() {
         showShell()
         val localBounds = rule.onNodeWithText("Local").fetchSemanticsNode().boundsInRoot
+        val backupBounds = rule.onNodeWithText("Backup").fetchSemanticsNode().boundsInRoot
         val settingsBounds = rule.onNodeWithText("Settings").fetchSemanticsNode().boundsInRoot
         // Bottom bar sits near the bottom of a 640dp-tall screen (xhdpi = 2x px density).
         assertThat(localBounds.top).isGreaterThan(1000f)
+        assertThat(backupBounds.top).isGreaterThan(1000f)
         assertThat(settingsBounds.top).isGreaterThan(1000f)
-        assertThat(settingsBounds.left).isGreaterThan(localBounds.left)
+        assertThat(backupBounds.left).isGreaterThan(localBounds.left)
+        assertThat(settingsBounds.left).isGreaterThan(backupBounds.left)
     }
 }

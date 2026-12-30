@@ -13,6 +13,7 @@ import com.fcg.app.platform.LocalDeleteCoordinator
 import com.fcg.app.platform.MediaPermissionRequests
 import com.fcg.app.platform.PermissionUiStatus
 import com.fcg.app.platform.UiPreferences
+import com.fcg.core.data.AutoBackupIngestionService
 import com.fcg.core.data.LocalMediaRepository
 import com.fcg.core.media.MediaPermissionInspector
 import com.fcg.core.model.LocalMediaId
@@ -57,6 +58,8 @@ class GalleryViewModel(
     private val shareService: AndroidShareService,
     private val clock: TimeProvider = TimeProvider { System.currentTimeMillis() },
     private val sdkInt: Int = Build.VERSION.SDK_INT,
+    private val autoBackupIngestionService: AutoBackupIngestionService? = null,
+    private val requestQueuePump: () -> Unit = {},
 ) : ViewModel() {
     private val initialSnapshot: MediaPermissionSnapshot = permissionInspector.inspect(clock.nowMillis())
     private val _state = MutableStateFlow(
@@ -194,6 +197,12 @@ class GalleryViewModel(
             try {
                 val now = clock.nowMillis()
                 val result = mediaSource.discover(now)
+                val previousState = repository.sourceState(mediaSource.sourceKind)
+                val previousIdentities = repository.getAll()
+                    .filter { it.sourceKind == mediaSource.sourceKind }
+                    .mapTo(HashSet()) { it.sourceIdentity }
+                val hadPriorDiscovery = previousState != null &&
+                    previousState.lastScanAtMillis > 0L
                 repository.applyDiscovery(
                     sourceKind = mediaSource.sourceKind,
                     result = result,
@@ -213,6 +222,10 @@ class GalleryViewModel(
                         ),
                     )
                 }
+                runAutomaticBackupIngestion(
+                    previousIdentities = previousIdentities,
+                    hadPriorDiscovery = hadPriorDiscovery,
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -221,6 +234,29 @@ class GalleryViewModel(
                 }
             }
         }
+    }
+
+    /**
+     * A4 automatic ingestion runs after a real discovery scan using the prior catalogue snapshot
+     * to distinguish newly discovered media. Existing media is only eligible through an explicit
+     * confirmed rule opt-in, and nothing is enqueued unless a rule is enabled and confirmed.
+     */
+    private suspend fun runAutomaticBackupIngestion(
+        previousIdentities: Set<String>,
+        hadPriorDiscovery: Boolean,
+    ) {
+        val service = autoBackupIngestionService ?: return
+        val outcome = try {
+            service.ingestScan(
+                previousSourceIdentities = previousIdentities,
+                hadPriorDiscovery = hadPriorDiscovery,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return
+        }
+        if (outcome.enqueued > 0) requestQueuePump()
     }
 
     private fun evaluateFromStoredRationale(snapshot: MediaPermissionSnapshot): PermissionUiStatus =
@@ -929,6 +965,8 @@ class GalleryViewModel(
                     deleteCoordinator = container.localDeleteCoordinator,
                     shareService = container.shareService,
                     clock = container.timeProvider,
+                    autoBackupIngestionService = container.autoBackupIngestionService,
+                    requestQueuePump = { container.backupWorkScheduler.requestImmediatePump() },
                 )
             }
         }

@@ -35,6 +35,8 @@ data class GalleryCallbacks(
     val onCancelDeleteDialog: () -> Unit = {},
     val onConfirmDelete: () -> Unit = {},
     val onShareSelected: () -> Unit = {},
+    /** Explicit manual backup of the selected local item IDs; never triggered by visibility. */
+    val onBackupSelected: (Set<LocalMediaId>) -> Unit = {},
     val onShareItem: (LocalMediaId) -> Unit = {},
     val videoPosition: (LocalMediaId) -> Long = { 0L },
     val saveVideoPosition: (LocalMediaId, Long) -> Unit = { _, _ -> },
