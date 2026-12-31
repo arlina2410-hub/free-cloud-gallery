@@ -135,6 +135,8 @@ object BackupFormatting {
     fun authStateLabel(state: AuthFlowState): String = when (state) {
         AuthFlowState.DISCONNECTED -> "Not connected"
         AuthFlowState.WAITING_PHONE_NUMBER -> "Waiting for phone number"
+        AuthFlowState.WAITING_EMAIL_ADDRESS -> "Waiting for email address"
+        AuthFlowState.WAITING_EMAIL_CODE -> "Waiting for email code"
         AuthFlowState.WAITING_CODE -> "Waiting for verification code"
         AuthFlowState.WAITING_PASSWORD -> "Waiting for Telegram password"
         AuthFlowState.CONNECTED -> "Connected"
@@ -149,6 +151,10 @@ object BackupFormatting {
             "No Telegram account is connected. Local Gallery continues to work offline."
         AuthFlowState.WAITING_PHONE_NUMBER ->
             "Enter your Telegram phone number. It is passed directly to the gateway and is not stored by the UI."
+        AuthFlowState.WAITING_EMAIL_ADDRESS ->
+            "Telegram requested an email address for login verification. It is passed directly to the gateway and is not stored by the UI."
+        AuthFlowState.WAITING_EMAIL_CODE ->
+            "Enter the verification code Telegram sent to your email address. The code is transient and never logged or saved."
         AuthFlowState.WAITING_CODE ->
             "Enter the verification code Telegram sent you. The code is transient and never logged or saved."
         AuthFlowState.WAITING_PASSWORD ->
@@ -168,6 +174,8 @@ object BackupFormatting {
     fun authStateIcon(state: AuthFlowState): ImageVector = when (state) {
         AuthFlowState.CONNECTED -> FcgIcons.Check
         AuthFlowState.WAITING_PHONE_NUMBER,
+        AuthFlowState.WAITING_EMAIL_ADDRESS,
+        AuthFlowState.WAITING_EMAIL_CODE,
         AuthFlowState.WAITING_CODE,
         AuthFlowState.WAITING_PASSWORD,
         -> FcgIcons.Lock

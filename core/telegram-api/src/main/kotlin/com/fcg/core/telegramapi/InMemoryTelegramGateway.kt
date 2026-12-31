@@ -25,6 +25,8 @@ class InMemoryTelegramGateway(
     private val timeProvider: TimeProvider = TimeProvider { System.currentTimeMillis() },
     private val expectedCode: String? = null,
     private val expectedPassword: String? = null,
+    private val requireEmailVerification: Boolean = false,
+    private val expectedEmailCode: String? = null,
     private val pageSize: Int = 50,
     initiallyConnected: Boolean = false,
 ) : TelegramGateway {
@@ -130,6 +132,45 @@ class InMemoryTelegramGateway(
         }
         // Only a transient boolean marker is kept; the supplied value is never stored or echoed.
         verifiedPhoneToken = "phone-entered"
+        authState = if (requireEmailVerification) {
+            AuthFlowState.WAITING_EMAIL_ADDRESS
+        } else {
+            AuthFlowState.WAITING_CODE
+        }
+        return GatewayResult.Success(
+            AuthStatus(
+                authState,
+                safeDetail = if (requireEmailVerification) "Email address required" else "Verification code required",
+            ),
+        )
+    }
+
+    override suspend fun submitEmailAddress(emailAddress: String): GatewayResult<AuthStatus> {
+        if (authState != AuthFlowState.WAITING_EMAIL_ADDRESS) {
+            return GatewayResult.Failure(
+                GatewayError(ErrorCategory.AUTH_REQUIRED, safeDetail = "Authorization is not waiting for an email address"),
+            )
+        }
+        if (emailAddress.isBlank() || !emailAddress.contains("@")) {
+            return GatewayResult.Failure(
+                GatewayError(ErrorCategory.AUTH_REQUIRED, safeDetail = "Email address input was rejected"),
+            )
+        }
+        authState = AuthFlowState.WAITING_EMAIL_CODE
+        return GatewayResult.Success(AuthStatus(authState, safeDetail = "Email verification code required"))
+    }
+
+    override suspend fun submitEmailCode(code: String): GatewayResult<AuthStatus> {
+        if (authState != AuthFlowState.WAITING_EMAIL_CODE) {
+            return GatewayResult.Failure(
+                GatewayError(ErrorCategory.AUTH_REQUIRED, safeDetail = "Authorization is not waiting for an email code"),
+            )
+        }
+        if (code.isBlank() || (expectedEmailCode != null && code != expectedEmailCode)) {
+            return GatewayResult.Failure(
+                GatewayError(ErrorCategory.AUTH_REQUIRED, safeDetail = "Email verification input was rejected"),
+            )
+        }
         authState = AuthFlowState.WAITING_CODE
         return GatewayResult.Success(AuthStatus(authState, safeDetail = "Verification code required"))
     }

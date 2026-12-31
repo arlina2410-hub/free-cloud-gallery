@@ -56,6 +56,8 @@ data class AuthUiState(
     val isUnavailable: Boolean get() = state == AuthFlowState.UNAVAILABLE
     val isWaitingForInput: Boolean
         get() = state == AuthFlowState.WAITING_PHONE_NUMBER ||
+            state == AuthFlowState.WAITING_EMAIL_ADDRESS ||
+            state == AuthFlowState.WAITING_EMAIL_CODE ||
             state == AuthFlowState.WAITING_CODE ||
             state == AuthFlowState.WAITING_PASSWORD
 }

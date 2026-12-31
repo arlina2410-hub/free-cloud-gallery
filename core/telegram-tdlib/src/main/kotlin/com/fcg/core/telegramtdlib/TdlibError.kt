@@ -100,7 +100,8 @@ internal object TdlibErrors {
             )
         }
         if (upper.contains("PHONE_CODE") || upper.contains("PASSWORD_HASH_INVALID") ||
-            upper.contains("PASSWORD_MISSING") || upper.contains("PHONE_NUMBER")
+            upper.contains("PASSWORD_MISSING") || upper.contains("PHONE_NUMBER") ||
+            upper.contains("EMAIL_") || upper.contains("CODE_INVALID") || upper.contains("CODE_EXPIRED")
         ) {
             return GatewayError(
                 category = ErrorCategory.AUTH_REQUIRED,

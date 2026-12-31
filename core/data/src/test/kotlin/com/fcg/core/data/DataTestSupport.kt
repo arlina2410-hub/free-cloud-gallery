@@ -320,6 +320,12 @@ class HookedTelegramGateway(
     override suspend fun submitPhoneNumber(phoneNumber: String): GatewayResult<AuthStatus> =
         delegate.submitPhoneNumber(phoneNumber)
 
+    override suspend fun submitEmailAddress(emailAddress: String): GatewayResult<AuthStatus> =
+        delegate.submitEmailAddress(emailAddress)
+
+    override suspend fun submitEmailCode(code: String): GatewayResult<AuthStatus> =
+        delegate.submitEmailCode(code)
+
     override suspend fun submitVerificationCode(code: String): GatewayResult<AuthStatus> =
         delegate.submitVerificationCode(code)
 

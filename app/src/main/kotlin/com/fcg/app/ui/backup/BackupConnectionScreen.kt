@@ -64,12 +64,16 @@ fun BackupConnectionScreen(
     // rememberSaveable, never logged. Leaving the screen or locking the Backup Gallery clears
     // them because the unlocked branch no longer composes these remember slots.
     var phone by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+    var emailCode by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmLogout by remember { mutableStateOf(false) }
 
     LaunchedEffect(auth.state) {
         phone = ""
+        email = ""
+        emailCode = ""
         code = ""
         password = ""
     }
@@ -189,6 +193,73 @@ fun BackupConnectionScreen(
                 }
             }
 
+            AuthFlowState.WAITING_EMAIL_ADDRESS -> {
+                BackupCard {
+                    Text(
+                        text = "Email address",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.onSurface,
+                    )
+                    OutlinedTextField(
+                        value = email,
+                        onValueChange = { email = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Email address") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        enabled = !auth.submitting,
+                    )
+                    Text(
+                        text = "The email address is transient input only. It is never logged, saved or placed in UI state.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceMuted,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(FcgDimens.xs)) {
+                        Button(
+                            onClick = { callbacks.onSubmitEmailAddress(email) },
+                            enabled = !auth.submitting && email.isNotBlank(),
+                        ) { Text("Continue") }
+                        OutlinedButton(
+                            onClick = callbacks.onCancelAuthorization,
+                            enabled = !auth.submitting,
+                        ) { Text("Cancel") }
+                    }
+                }
+            }
+
+            AuthFlowState.WAITING_EMAIL_CODE -> {
+                BackupCard {
+                    Text(
+                        text = "Email verification code",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.onSurface,
+                    )
+                    OutlinedTextField(
+                        value = emailCode,
+                        onValueChange = { emailCode = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Code from email") },
+                        enabled = !auth.submitting,
+                    )
+                    Text(
+                        text = "The code is transient input only. It is never logged, saved or placed in UI state.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceMuted,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(FcgDimens.xs)) {
+                        Button(
+                            onClick = { callbacks.onSubmitEmailCode(emailCode) },
+                            enabled = !auth.submitting && emailCode.isNotBlank(),
+                        ) { Text("Verify") }
+                        OutlinedButton(
+                            onClick = callbacks.onCancelAuthorization,
+                            enabled = !auth.submitting,
+                        ) { Text("Cancel") }
+                    }
+                }
+            }
+
             AuthFlowState.WAITING_CODE -> {
                 BackupCard {
                     Text(
@@ -280,12 +351,30 @@ fun BackupConnectionScreen(
             }
 
             AuthFlowState.UNAVAILABLE -> {
+                val detail = auth.safeDetail?.takeIf { it.isNotBlank() }
+                val isUnconfiguredOrInitializing = detail == null ||
+                    detail.contains("not configured", ignoreCase = true) ||
+                    detail.contains("not initialized", ignoreCase = true) ||
+                    detail.contains("initializing", ignoreCase = true)
                 BackupBanner(
-                    text = "This build has no usable Telegram credentials or gateway. Connection stays unavailable and no upload can be queued until a configured integration is provided.",
+                    text = if (isUnconfiguredOrInitializing) {
+                        "This build has no usable Telegram credentials or gateway. Connection stays unavailable and no upload can be queued until a configured integration is provided."
+                    } else {
+                        detail
+                    },
                     icon = FcgIcons.Warning,
                     containerColor = colors.warningContainer,
                     contentColor = colors.onSemanticContainer,
                 )
+                if (!isUnconfiguredOrInitializing) {
+                    OutlinedButton(
+                        onClick = callbacks.onCancelAuthorization,
+                        enabled = !auth.submitting,
+                        modifier = Modifier.heightIn(min = FcgDimens.touchTarget),
+                    ) {
+                        Text("Reset sign-in")
+                    }
+                }
             }
         }
 

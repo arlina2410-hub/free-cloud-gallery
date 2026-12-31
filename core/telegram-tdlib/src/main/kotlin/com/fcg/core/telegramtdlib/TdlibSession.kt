@@ -153,6 +153,14 @@ internal class TdlibSession(
             is TdApi.AuthorizationStateWaitPhoneNumber -> AuthStatus(
                 state = if (authorizationInProgress) AuthFlowState.WAITING_PHONE_NUMBER else AuthFlowState.DISCONNECTED,
             )
+            is TdApi.AuthorizationStateWaitEmailAddress -> AuthStatus(
+                state = AuthFlowState.WAITING_EMAIL_ADDRESS,
+                safeDetail = "Telegram email address required",
+            )
+            is TdApi.AuthorizationStateWaitEmailCode -> AuthStatus(
+                state = AuthFlowState.WAITING_EMAIL_CODE,
+                safeDetail = "Telegram email verification code required",
+            )
             is TdApi.AuthorizationStateWaitCode -> AuthStatus(
                 state = AuthFlowState.WAITING_CODE,
                 safeDetail = "Telegram verification code required",
@@ -160,6 +168,18 @@ internal class TdlibSession(
             is TdApi.AuthorizationStateWaitPassword -> AuthStatus(
                 state = AuthFlowState.WAITING_PASSWORD,
                 safeDetail = "Telegram two-step verification password required",
+            )
+            is TdApi.AuthorizationStateWaitRegistration -> AuthStatus(
+                state = AuthFlowState.UNAVAILABLE,
+                safeDetail = "This phone number is not registered with Telegram; FCG does not create new Telegram accounts",
+            )
+            is TdApi.AuthorizationStateWaitOtherDeviceConfirmation -> AuthStatus(
+                state = AuthFlowState.UNAVAILABLE,
+                safeDetail = "Telegram requested QR confirmation on another device; use phone number sign-in",
+            )
+            is TdApi.AuthorizationStateWaitPremiumPurchase -> AuthStatus(
+                state = AuthFlowState.UNAVAILABLE,
+                safeDetail = "Telegram requested a Premium purchase to continue sign-in; FCG does not require or initiate Telegram Premium purchases",
             )
             is TdApi.AuthorizationStateLoggingOut,
             is TdApi.AuthorizationStateClosing,
@@ -516,6 +536,8 @@ internal class TdlibSession(
             is TdApi.AuthorizationStateWaitPhoneNumber -> {
                 // Keep the in-progress flag so the UI can continue the explicit authorization flow.
             }
+            is TdApi.AuthorizationStateWaitEmailAddress,
+            is TdApi.AuthorizationStateWaitEmailCode,
             is TdApi.AuthorizationStateWaitCode,
             is TdApi.AuthorizationStateWaitPassword,
             -> authorizationInProgress = true

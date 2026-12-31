@@ -83,6 +83,8 @@ class TdlibTelegramGateway internal constructor(
                 session.markAuthorizationInProgress(true)
                 GatewayResult.Success(session.status())
             }
+            is TdApi.AuthorizationStateWaitEmailAddress,
+            is TdApi.AuthorizationStateWaitEmailCode,
             is TdApi.AuthorizationStateWaitCode,
             is TdApi.AuthorizationStateWaitPassword,
             -> GatewayResult.Success(session.status())
@@ -106,6 +108,32 @@ class TdlibTelegramGateway internal constructor(
                 TdApi.PhoneNumberAuthenticationSettings(false, false, false, false, false, null, emptyArray()),
             ),
         )
+        session.awaitAuthChange(previous)
+        GatewayResult.Success(session.status())
+    }
+
+    override suspend fun submitEmailAddress(emailAddress: String): GatewayResult<AuthStatus> = guarded {
+        val email = validateEmailAddress(emailAddress)
+        session.ensureStarted()
+        if (session.currentAuthState() !is TdApi.AuthorizationStateWaitEmailAddress) {
+            return@guarded authFailure("Authorization is not waiting for an email address")
+        }
+        val previous = session.currentAuthState()
+            ?: return@guarded authFailure("Authorization is not initialized")
+        session.request(TdApi.SetAuthenticationEmailAddress(email))
+        session.awaitAuthChange(previous)
+        GatewayResult.Success(session.status())
+    }
+
+    override suspend fun submitEmailCode(code: String): GatewayResult<AuthStatus> = guarded {
+        val safeCode = validateCode(code)
+        session.ensureStarted()
+        if (session.currentAuthState() !is TdApi.AuthorizationStateWaitEmailCode) {
+            return@guarded authFailure("Authorization is not waiting for an email code")
+        }
+        val previous = session.currentAuthState()
+            ?: return@guarded authFailure("Authorization is not initialized")
+        session.request(TdApi.CheckAuthenticationEmailCode(TdApi.EmailAddressAuthenticationCode(safeCode)))
         session.awaitAuthChange(previous)
         GatewayResult.Success(session.status())
     }
@@ -579,7 +607,7 @@ class TdlibTelegramGateway internal constructor(
         val now = System.currentTimeMillis()
         val selfChat = session.request(TdApi.CreatePrivateChat(me.id, false)) as? TdApi.Chat
             ?: throw TdlibUnavailableException("Telegram Saved Messages chat is unavailable")
-        val saved = savedMessagesDestination(selfChat.id, me.id, now)
+        val saved = savedMessagesDestination(selfChat.id, me.id, now, isPremium = me.isPremium)
         val results = LinkedHashMap<String, BackupDestination>()
         results[saved.id.value] = saved
         for (chatId in session.listChatIds()) {
@@ -611,7 +639,7 @@ class TdlibTelegramGateway internal constructor(
                 if (TdlibErrors.isNotFound(e) || isDestinationInaccessible(e)) continue
                 throw e
             }
-            val destination = channelDestination(chat, supergroup, member, me.id, now)
+            val destination = channelDestination(chat, supergroup, member, me.id, now, isPremium = me.isPremium)
             if (destination.membershipConfirmed) {
                 results[destination.id.value] = destination
             }
@@ -649,7 +677,7 @@ class TdlibTelegramGateway internal constructor(
         val destination = when (val type = chat.type) {
             is TdApi.ChatTypePrivate -> {
                 if (type.userId != me.id || chat.id != chatId) null
-                else savedMessagesDestination(chat.id, me.id, now)
+                else savedMessagesDestination(chat.id, me.id, now, isPremium = me.isPremium)
             }
             is TdApi.ChatTypeSupergroup -> {
                 if (!type.isChannel) {
@@ -660,7 +688,7 @@ class TdlibTelegramGateway internal constructor(
                         null
                     } else {
                         val member = session.getChatMember(chat.id, me.id)
-                        channelDestination(chat, supergroup, member, me.id, now)
+                        channelDestination(chat, supergroup, member, me.id, now, isPremium = me.isPremium)
                     }
                 }
             }
@@ -682,6 +710,7 @@ class TdlibTelegramGateway internal constructor(
         chatId: Long,
         accountId: Long,
         nowMillis: Long,
+        isPremium: Boolean,
     ): BackupDestination = BackupDestination(
         id = StableIds.destinationId(PROVIDER, accountId.toString(), chatId.toString()),
         provider = PROVIDER,
@@ -689,7 +718,7 @@ class TdlibTelegramGateway internal constructor(
         kind = DestinationKind.SAVED_MESSAGES,
         remotePeerId = chatId.toString(),
         displayName = "Saved Messages",
-        capabilities = capabilities(canUpload = true, canDelete = true),
+        capabilities = capabilities(canUpload = true, canDelete = true, isPremium = isPremium),
         membershipConfirmed = true,
         canPost = true,
         canReadHistory = true,
@@ -703,6 +732,7 @@ class TdlibTelegramGateway internal constructor(
         member: TdApi.ChatMember,
         accountId: Long,
         nowMillis: Long,
+        isPremium: Boolean,
     ): BackupDestination {
         val status = member.status
         val creator = status is TdApi.ChatMemberStatusCreator && status.isMember
@@ -720,7 +750,7 @@ class TdlibTelegramGateway internal constructor(
             kind = DestinationKind.PRIVATE_CHANNEL,
             remotePeerId = chat.id.toString(),
             displayName = chat.title.ifBlank { "Private channel" },
-            capabilities = capabilities(canUpload = canPost, canDelete = canDelete),
+            capabilities = capabilities(canUpload = canPost, canDelete = canDelete, isPremium = isPremium),
             membershipConfirmed = membershipConfirmed,
             canPost = canPost,
             canReadHistory = membershipConfirmed,
@@ -730,8 +760,9 @@ class TdlibTelegramGateway internal constructor(
     }
 
     private fun isPrivateChannel(supergroup: TdApi.Supergroup): Boolean {
-        // Fail closed if username metadata is unavailable: we cannot prove the channel is private.
-        val usernames = supergroup.usernames ?: return false
+        // In TDLib td_api.tl, Supergroup.usernames is @nullable and is null when a channel has
+        // no usernames at all (i.e. a private channel). When non-null, verify no username is set.
+        val usernames = supergroup.usernames ?: return true
         return usernames.activeUsernames.isNullOrEmpty() &&
             usernames.editableUsername.isNullOrBlank() &&
             usernames.collectibleUsernames.isNullOrEmpty() &&
@@ -741,17 +772,23 @@ class TdlibTelegramGateway internal constructor(
     private fun isDestinationInaccessible(throwable: Throwable): Boolean =
         TdlibErrors.toGatewayError(throwable).category == ErrorCategory.DESTINATION_UNAVAILABLE
 
-    private fun capabilities(canUpload: Boolean, canDelete: Boolean): DestinationCapabilities =
-        DestinationCapabilities(
+    private fun capabilities(
+        canUpload: Boolean,
+        canDelete: Boolean,
+        isPremium: Boolean,
+    ): DestinationCapabilities {
+        val maxBytes = if (isPremium) MAX_PREMIUM_FILE_BYTES else MAX_STANDARD_FILE_BYTES
+        return DestinationCapabilities(
             canUploadOriginal = canUpload,
             canDownloadOriginal = true,
             canEnumerateHistory = true,
             canDelete = canDelete,
             canVerifyRemoteSize = true,
             canVerifyRemoteSha256 = false,
-            maxUploadBytes = MAX_FILE_BYTES,
-            maxDownloadBytes = MAX_FILE_BYTES,
+            maxUploadBytes = maxBytes,
+            maxDownloadBytes = maxBytes,
         )
+    }
 
     private fun receiptFromMessage(
         message: TdApi.Message,
@@ -1030,6 +1067,15 @@ class TdlibTelegramGateway internal constructor(
         return phone
     }
 
+    private fun validateEmailAddress(value: String): String {
+        val email = value.trim()
+        val valid = email.length in 3..254 &&
+            email.contains('@') &&
+            !email.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }
+        if (!valid) throw TdlibCategoryException(ErrorCategory.AUTH_REQUIRED, "The email address was rejected")
+        return email
+    }
+
     private fun validateCode(value: String): String {
         val code = value.trim()
         if (code.isEmpty() || code.length > 64 || code.any { it.code < 0x20 || it.code == 0x7f }) {
@@ -1122,6 +1168,7 @@ class TdlibTelegramGateway internal constructor(
         const val MAX_RECONCILE_HISTORY_PAGES = 20
         const val MAX_RECONCILE_TOPIC_ATTEMPTS = 20
         const val DOWNLOAD_BUFFER_SIZE = 64 * 1024
-        val MAX_FILE_BYTES: Long = 4_000L * 1024L * 1024L
+        val MAX_STANDARD_FILE_BYTES: Long = 2_000L * 1024L * 1024L
+        val MAX_PREMIUM_FILE_BYTES: Long = 4_000L * 1024L * 1024L
     }
 }

@@ -29,6 +29,12 @@ class UnconfiguredTelegramGateway : TelegramGateway {
     override suspend fun submitPhoneNumber(phoneNumber: String): GatewayResult<AuthStatus> =
         GatewayResult.Failure(notConfigured)
 
+    override suspend fun submitEmailAddress(emailAddress: String): GatewayResult<AuthStatus> =
+        GatewayResult.Failure(notConfigured)
+
+    override suspend fun submitEmailCode(code: String): GatewayResult<AuthStatus> =
+        GatewayResult.Failure(notConfigured)
+
     override suspend fun submitVerificationCode(code: String): GatewayResult<AuthStatus> =
         GatewayResult.Failure(notConfigured)
 

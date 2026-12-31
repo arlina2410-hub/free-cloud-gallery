@@ -15,6 +15,8 @@ import java.io.OutputStream
 enum class AuthFlowState {
     DISCONNECTED,
     WAITING_PHONE_NUMBER,
+    WAITING_EMAIL_ADDRESS,
+    WAITING_EMAIL_CODE,
     WAITING_CODE,
     WAITING_PASSWORD,
     CONNECTED,
@@ -134,6 +136,10 @@ interface TelegramGateway {
     suspend fun beginAuthorization(): GatewayResult<AuthStatus>
 
     suspend fun submitPhoneNumber(phoneNumber: String): GatewayResult<AuthStatus>
+
+    suspend fun submitEmailAddress(emailAddress: String): GatewayResult<AuthStatus>
+
+    suspend fun submitEmailCode(code: String): GatewayResult<AuthStatus>
 
     suspend fun submitVerificationCode(code: String): GatewayResult<AuthStatus>
 

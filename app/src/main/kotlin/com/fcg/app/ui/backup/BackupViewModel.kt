@@ -284,6 +284,26 @@ class BackupViewModel(
     }
 
     /** Sensitive input is passed transiently to the gateway and never stored in UI state or logs. */
+    fun submitEmailAddress(emailAddress: String) {
+        if (!galleryGuard()) return
+        if (emailAddress.isBlank()) {
+            _state.update { it.copy(auth = it.auth.copy(error = "Enter an email address to continue.")) }
+            return
+        }
+        runAuthCommand { gateway.submitEmailAddress(emailAddress) }
+    }
+
+    /** Sensitive input is passed transiently to the gateway and never stored in UI state or logs. */
+    fun submitEmailCode(code: String) {
+        if (!galleryGuard()) return
+        if (code.isBlank()) {
+            _state.update { it.copy(auth = it.auth.copy(error = "Enter the email verification code.")) }
+            return
+        }
+        runAuthCommand { gateway.submitEmailCode(code) }
+    }
+
+    /** Sensitive input is passed transiently to the gateway and never stored in UI state or logs. */
     fun submitVerificationCode(code: String) {
         if (!galleryGuard()) return
         if (code.isBlank()) {

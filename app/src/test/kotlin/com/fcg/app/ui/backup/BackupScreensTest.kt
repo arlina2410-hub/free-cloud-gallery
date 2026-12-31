@@ -234,6 +234,8 @@ class BackupScreensTest {
         val callbacks = BackupCallbacks(
             onBeginAuthorization = { calls += "begin" },
             onSubmitPhoneNumber = { calls += "phone:$it" },
+            onSubmitEmailAddress = { calls += "email:$it" },
+            onSubmitEmailCode = { calls += "emailCode:$it" },
             onSubmitVerificationCode = { calls += "code:$it" },
             onSubmitPassword = { calls += "password:$it" },
             onCancelAuthorization = { calls += "cancel" },
@@ -248,6 +250,8 @@ class BackupScreensTest {
         val expectedLabels = mapOf(
             AuthFlowState.DISCONNECTED to "Not connected",
             AuthFlowState.WAITING_PHONE_NUMBER to "Waiting for phone number",
+            AuthFlowState.WAITING_EMAIL_ADDRESS to "Waiting for email address",
+            AuthFlowState.WAITING_EMAIL_CODE to "Waiting for email code",
             AuthFlowState.WAITING_CODE to "Waiting for verification code",
             AuthFlowState.WAITING_PASSWORD to "Waiting for Telegram password",
             AuthFlowState.CONNECTED to "Connected",
@@ -275,6 +279,18 @@ class BackupScreensTest {
         rule.onNodeWithText("Cancel").performScrollTo().performClick()
         assertThat(calls).contains("cancel")
 
+        state = AuthUiState(state = AuthFlowState.WAITING_EMAIL_ADDRESS)
+        rule.waitForIdle()
+        rule.onNode(hasSetTextAction()).performTextInput("user@example.com")
+        rule.onNodeWithText("Continue").performScrollTo().performClick()
+        assertThat(calls).contains("email:user@example.com")
+
+        state = AuthUiState(state = AuthFlowState.WAITING_EMAIL_CODE)
+        rule.waitForIdle()
+        rule.onNode(hasSetTextAction()).performTextInput("654321")
+        rule.onNodeWithText("Verify").performScrollTo().performClick()
+        assertThat(calls).contains("emailCode:654321")
+
         state = AuthUiState(state = AuthFlowState.WAITING_CODE)
         rule.waitForIdle()
         rule.onNode(hasSetTextAction()).performTextInput("123456")
@@ -286,6 +302,19 @@ class BackupScreensTest {
         rule.onNode(hasSetTextAction()).performTextInput("synthetic-password")
         rule.onNodeWithText("Submit password").performScrollTo().performClick()
         assertThat(calls).contains("password:synthetic-password")
+
+        state = AuthUiState(
+            state = AuthFlowState.UNAVAILABLE,
+            safeDetail = "This phone number is not registered with Telegram; FCG does not create new Telegram accounts",
+        )
+        rule.waitForIdle()
+        assertThat(
+            rule.onAllNodesWithText(
+                "This build has no usable Telegram credentials or gateway. Connection stays unavailable and no upload can be queued until a configured integration is provided.",
+            ).fetchSemanticsNodes(),
+        ).isEmpty()
+        rule.onNodeWithText("Reset sign-in").performScrollTo().performClick()
+        assertThat(calls.count { it == "cancel" }).isEqualTo(2)
 
         state = AuthUiState(state = AuthFlowState.CONNECTED, accountRef = "fake-account-1")
         rule.waitForIdle()

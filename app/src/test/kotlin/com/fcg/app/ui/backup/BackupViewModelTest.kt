@@ -162,6 +162,44 @@ class BackupViewModelTest {
     }
 
     @Test
+    fun emailAuthFlowTransitionsAndNeverPersistsEmailOrCode() {
+        val f = fixture(initiallyConnected = false)
+        val emailGateway = com.fcg.core.telegramapi.InMemoryTelegramGateway(
+            destinations = listOf(f.destination),
+            timeProvider = f.clock,
+            requireEmailVerification = true,
+            expectedEmailCode = "654321",
+            expectedCode = "123456",
+            initiallyConnected = false,
+        )
+        val vm = f.createViewModel(emailGateway)
+        unlock(vm)
+        vm.beginAuthorization()
+        awaitState(vm) { vm.state.value.auth.state == AuthFlowState.WAITING_PHONE_NUMBER }
+        vm.submitPhoneNumber("+15550109999")
+        awaitState(vm) { vm.state.value.auth.state == AuthFlowState.WAITING_EMAIL_ADDRESS }
+
+        vm.submitEmailAddress("   ")
+        awaitState(vm) { vm.state.value.auth.error == "Enter an email address to continue." }
+        vm.submitEmailAddress("user@example.com")
+        awaitState(vm) { vm.state.value.auth.state == AuthFlowState.WAITING_EMAIL_CODE }
+        assertThat(vm.state.value.toString()).doesNotContain("user@example.com")
+
+        vm.submitEmailCode("   ")
+        awaitState(vm) { vm.state.value.auth.error == "Enter the email verification code." }
+        vm.submitEmailCode("000000")
+        awaitState(vm) { vm.state.value.auth.error != null && !vm.state.value.auth.submitting }
+        assertThat(vm.state.value.toString()).doesNotContain("000000")
+
+        vm.submitEmailCode("654321")
+        awaitState(vm) { vm.state.value.auth.state == AuthFlowState.WAITING_CODE }
+        assertThat(vm.state.value.toString()).doesNotContain("654321")
+
+        vm.submitVerificationCode("123456")
+        awaitState(vm) { vm.state.value.auth.isConnected }
+    }
+
+    @Test
     fun authCommandCrossingLockIsCancelledAndNeverPublishesConnectedStatus() = runBlocking {
         val f = fixture(
             initiallyConnected = false,
@@ -927,6 +965,8 @@ class BackupViewModelTest {
         denied { vm.deleteRemoteCopy(record.id) }
         denied { vm.beginAuthorization() }
         denied { vm.submitPhoneNumber("+15550109999") }
+        denied { vm.submitEmailAddress("user@example.com") }
+        denied { vm.submitEmailCode("654321") }
         denied { vm.submitVerificationCode("123456") }
         denied { vm.submitPassword("synthetic-password") }
         denied { vm.cancelAuthorization() }

@@ -159,6 +159,38 @@ class TelegramGatewayContractTest {
     }
 
     @Test
+    fun emailVerificationFlowRejectsBadInputsAndNeverEchoesThem() = runTest {
+        val syntheticPhone = "+10000000002"
+        val syntheticEmail = "synthetic@example.com"
+        val syntheticEmailCode = "24680"
+        val syntheticCode = "13579"
+        val fake = InMemoryTelegramGateway(
+            destinations = listOf(destination()),
+            timeProvider = clock,
+            requireEmailVerification = true,
+            expectedEmailCode = syntheticEmailCode,
+            expectedCode = syntheticCode,
+            initiallyConnected = false,
+        )
+        assertThat(fake.beginAuthorization().getOrNull()?.state).isEqualTo(AuthFlowState.WAITING_PHONE_NUMBER)
+        val phoneResult = fake.submitPhoneNumber(syntheticPhone)
+        assertThat(phoneResult.getOrNull()?.state).isEqualTo(AuthFlowState.WAITING_EMAIL_ADDRESS)
+        val badEmail = fake.submitEmailAddress("not-an-email")
+        assertThat(badEmail.errorOrNull()?.category).isEqualTo(ErrorCategory.AUTH_REQUIRED)
+        assertThat(badEmail.toString()).doesNotContain("not-an-email")
+        val emailResult = fake.submitEmailAddress(syntheticEmail)
+        assertThat(emailResult.getOrNull()?.state).isEqualTo(AuthFlowState.WAITING_EMAIL_CODE)
+        assertThat(emailResult.toString()).doesNotContain(syntheticEmail)
+        val badEmailCode = fake.submitEmailCode("00000")
+        assertThat(badEmailCode.errorOrNull()?.category).isEqualTo(ErrorCategory.AUTH_REQUIRED)
+        assertThat(badEmailCode.toString()).doesNotContain("00000")
+        val emailCodeResult = fake.submitEmailCode(syntheticEmailCode)
+        assertThat(emailCodeResult.getOrNull()?.state).isEqualTo(AuthFlowState.WAITING_CODE)
+        assertThat(emailCodeResult.toString()).doesNotContain(syntheticEmailCode)
+        assertThat(fake.submitVerificationCode(syntheticCode).getOrNull()?.state).isEqualTo(AuthFlowState.CONNECTED)
+    }
+
+    @Test
     fun uploadPreservesExactBytesAndReturnsRetrievableReferenceAndMarker() = runTest {
         val fake = gateway()
         val original = ByteArray(4096) { index -> (index % 251).toByte() }

@@ -67,10 +67,25 @@ class TdlibTelegramGatewayTest {
         assertTrue(channel.membershipConfirmed)
         assertTrue(channel.canPost)
         assertTrue(channel.canReadHistory)
-        assertEquals(4_000L * 1024L * 1024L, saved.capabilities.maxUploadBytes)
-        assertEquals(4_000L * 1024L * 1024L, channel.capabilities.maxDownloadBytes)
+        assertEquals(2_000L * 1024L * 1024L, saved.capabilities.maxUploadBytes)
+        assertEquals(2_000L * 1024L * 1024L, channel.capabilities.maxDownloadBytes)
         assertFalse(saved.capabilities.canVerifyRemoteSha256)
         assertTrue(destinations.none { it.remotePeerId == TdlibTestData.PUBLIC_CHANNEL_ID.toString() })
+    }
+
+    @Test
+    fun `premium account reports 4000 MiB per-file limit`() = runBlocking {
+        harness.factory.responder = { function ->
+            if (function is TdApi.GetMe) {
+                TdlibTestData.user().apply { isPremium = true }
+            } else {
+                backend.handle(function)
+            }
+        }
+        val destinations = harness.gateway.listDestinations().success()
+        val saved = destinations.single { it.kind == DestinationKind.SAVED_MESSAGES }
+        assertEquals(4_000L * 1024L * 1024L, saved.capabilities.maxUploadBytes)
+        assertEquals(4_000L * 1024L * 1024L, saved.capabilities.maxDownloadBytes)
     }
 
     @Test
@@ -339,7 +354,7 @@ class TdlibTelegramGatewayTest {
     }
 
     @Test
-    fun `channels without inspectable username metadata are excluded fail closed`() = runBlocking {
+    fun `private channels with null usernames object in TDLib are discovered`() = runBlocking {
         harness.factory.responder = { function ->
             if (function is TdApi.GetSupergroup &&
                 function.supergroupId == TdlibTestData.CHANNEL_SUPERGROUP_ID
@@ -350,8 +365,8 @@ class TdlibTelegramGatewayTest {
             }
         }
         val destinations = harness.gateway.listDestinations().success()
-        assertEquals(1, destinations.size)
-        assertEquals(DestinationKind.SAVED_MESSAGES, destinations.single().kind)
+        assertEquals(2, destinations.size)
+        assertTrue(destinations.any { it.kind == DestinationKind.PRIVATE_CHANNEL })
     }
 
     @Test
@@ -694,5 +709,105 @@ class TdlibTelegramGatewayTest {
         val failure = harness.gateway.submitPhoneNumber("not a phone\nnumber").failure()
         assertEquals(ErrorCategory.AUTH_REQUIRED, failure.category)
         assertTrue(harness.client.sent<TdApi.SetAuthenticationPhoneNumber>().isEmpty())
+    }
+
+    @Test
+    fun `email address and email code authorization steps complete cleanly without leaking inputs`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateWaitPhoneNumber()
+                is TdApi.SetAuthenticationPhoneNumber -> {
+                    harness.client.emit(
+                        TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateWaitEmailAddress()),
+                    )
+                    TdApi.Ok()
+                }
+                is TdApi.SetAuthenticationEmailAddress -> {
+                    harness.client.emit(
+                        TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateWaitEmailCode()),
+                    )
+                    TdApi.Ok()
+                }
+                is TdApi.CheckAuthenticationEmailCode -> {
+                    harness.client.emit(
+                        TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateWaitCode()),
+                    )
+                    TdApi.Ok()
+                }
+                is TdApi.CheckAuthenticationCode -> {
+                    harness.client.emit(
+                        TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateReady()),
+                    )
+                    TdApi.Ok()
+                }
+                is TdApi.GetMe -> TdlibTestData.user()
+                else -> TdApi.Ok()
+            }
+        }
+        assertEquals(AuthFlowState.WAITING_PHONE_NUMBER, harness.gateway.beginAuthorization().success().state)
+        val emailStep = harness.gateway.submitPhoneNumber("+15551234567").success()
+        assertEquals(AuthFlowState.WAITING_EMAIL_ADDRESS, emailStep.state)
+        val emailCodeStep = harness.gateway.submitEmailAddress("user@example.com").success()
+        assertEquals(AuthFlowState.WAITING_EMAIL_CODE, emailCodeStep.state)
+        assertFalse(emailCodeStep.safeDetail.orEmpty().contains("user@example.com"))
+        val smsCodeStep = harness.gateway.submitEmailCode("654321").success()
+        assertEquals(AuthFlowState.WAITING_CODE, smsCodeStep.state)
+        assertFalse(smsCodeStep.safeDetail.orEmpty().contains("654321"))
+        val connected = harness.gateway.submitVerificationCode("12345").success()
+        assertEquals(AuthFlowState.CONNECTED, connected.state)
+    }
+
+    @Test
+    fun `invalid email address is rejected before any Telegram request`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateWaitEmailAddress()
+                else -> TdApi.Ok()
+            }
+        }
+        harness.gateway.beginAuthorization().success()
+        val failure = harness.gateway.submitEmailAddress("not-an-email").failure()
+        assertEquals(ErrorCategory.AUTH_REQUIRED, failure.category)
+        assertTrue(harness.client.sent<TdApi.SetAuthenticationEmailAddress>().isEmpty())
+    }
+
+    @Test
+    fun `wait registration maps to UNAVAILABLE with explicit non-signup message`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateWaitRegistration()
+                else -> TdApi.Ok()
+            }
+        }
+        val status = harness.gateway.authStatus().success()
+        assertEquals(AuthFlowState.UNAVAILABLE, status.state)
+        assertTrue(status.safeDetail.orEmpty().contains("does not create new Telegram accounts"))
+    }
+
+    @Test
+    fun `wait other device confirmation maps to UNAVAILABLE with QR guidance`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateWaitOtherDeviceConfirmation("tg://login?token=fake")
+                else -> TdApi.Ok()
+            }
+        }
+        val status = harness.gateway.authStatus().success()
+        assertEquals(AuthFlowState.UNAVAILABLE, status.state)
+        assertTrue(status.safeDetail.orEmpty().contains("QR confirmation"))
+        assertFalse(status.safeDetail.orEmpty().contains("tg://login"))
+    }
+
+    @Test
+    fun `wait premium purchase maps to UNAVAILABLE without requiring premium`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateWaitPremiumPurchase()
+                else -> TdApi.Ok()
+            }
+        }
+        val status = harness.gateway.authStatus().success()
+        assertEquals(AuthFlowState.UNAVAILABLE, status.state)
+        assertTrue(status.safeDetail.orEmpty().contains("Premium"))
     }
 }
