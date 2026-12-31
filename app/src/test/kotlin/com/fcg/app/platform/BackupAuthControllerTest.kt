@@ -1,6 +1,7 @@
 package com.fcg.app.platform
 
 import com.fcg.app.MutableClock
+import com.fcg.core.model.TimeProvider
 import com.fcg.core.security.AuthAttemptResult
 import com.fcg.core.security.AuthGateConfig
 import com.fcg.core.security.BackupGalleryAuthGate
@@ -100,6 +101,121 @@ class BackupAuthControllerTest {
         job.join()
         assertThat(f.controller.state.value.authenticating).isFalse()
         assertThat(f.controller.state.value.gateState).isEqualTo(GateState.UNLOCKED)
+    }
+
+    @Test
+    fun refreshDuringPendingUnlockDoesNotPublishIntermediateProviderState() = runTest {
+        val clock = MutableClock(1_700_000_000_000L)
+        val gate = BackupGalleryAuthGate(LocalAuthProvider { AuthAttemptResult.Unavailable }, clock)
+        lateinit var controller: BackupAuthController
+        var triggered = false
+        var observedDuringRefresh: BackupAuthUiState? = null
+        val timing = TimeProvider {
+            if (!triggered && gate.state() == GateState.PROVIDER_UNAVAILABLE) {
+                triggered = true
+                controller.refresh()
+                observedDuringRefresh = controller.state.value
+            }
+            clock.now
+        }
+        controller = BackupAuthController(gate, timing)
+
+        assertThat(controller.unlock()).isEqualTo(UnlockResult.ProviderUnavailable)
+        assertThat(triggered).isTrue()
+        // The refresh that raced the final gate transition must not publish an intermediate
+        // PROVIDER_UNAVAILABLE state with a cleared message while authentication is in flight.
+        assertThat(observedDuringRefresh).isNotNull()
+        assertThat(observedDuringRefresh!!.gateState).isEqualTo(GateState.LOCKED)
+        assertThat(observedDuringRefresh!!.authenticating).isTrue()
+        assertThat(observedDuringRefresh!!.message).isNull()
+
+        val expectedMessage =
+            "Device screen lock with strong biometric or device credential is required to unlock the Backup Gallery."
+        assertThat(controller.state.value.gateState).isEqualTo(GateState.PROVIDER_UNAVAILABLE)
+        assertThat(controller.state.value.authenticating).isFalse()
+        assertThat(controller.state.value.message).isEqualTo(expectedMessage)
+        controller.refresh()
+        assertThat(controller.state.value.gateState).isEqualTo(GateState.PROVIDER_UNAVAILABLE)
+        assertThat(controller.state.value.message).isEqualTo(expectedMessage)
+    }
+
+    @Test
+    fun concurrentUnlockWhilePromptOpenReturnsCancelledWithoutDisturbingActiveAttempt() = runTest {
+        val f = ControllerFixture()
+        val pending = CompletableDeferred<Unit>()
+        f.providerGate = pending
+        f.nextResult = AuthAttemptResult.Success
+        var firstResult: UnlockResult? = null
+        val first = launch { firstResult = f.controller.unlock() }
+        runCurrent()
+        assertThat(f.controller.state.value.authenticating).isTrue()
+
+        assertThat(f.controller.unlock()).isEqualTo(UnlockResult.Cancelled)
+        assertThat(f.providerCalls).isEqualTo(1)
+        assertThat(f.controller.state.value.authenticating).isTrue()
+        assertThat(f.controller.state.value.message).isNull()
+        assertThat(f.controller.state.value.isUnlocked).isFalse()
+
+        pending.complete(Unit)
+        first.join()
+        assertThat(firstResult).isEqualTo(UnlockResult.Unlocked)
+        assertThat(f.controller.state.value.gateState).isEqualTo(GateState.UNLOCKED)
+        assertThat(f.controller.state.value.authenticating).isFalse()
+    }
+
+    @Test
+    fun lockDuringProviderPromptIgnoresStaleSuccessAndAllowsFreshUnlock() = runTest {
+        val f = ControllerFixture()
+        val pending = CompletableDeferred<Unit>()
+        f.providerGate = pending
+        f.nextResult = AuthAttemptResult.Success
+        var staleResult: UnlockResult? = null
+        val inFlight = launch { staleResult = f.controller.unlock() }
+        runCurrent()
+        assertThat(f.controller.state.value.authenticating).isTrue()
+
+        f.controller.lock()
+        assertThat(f.controller.state.value.gateState).isEqualTo(GateState.LOCKED)
+        assertThat(f.controller.state.value.authenticating).isFalse()
+        assertThat(f.controller.state.value.isUnlocked).isFalse()
+
+        pending.complete(Unit)
+        inFlight.join()
+        assertThat(staleResult).isEqualTo(UnlockResult.Cancelled)
+        assertThat(f.controller.state.value.gateState).isEqualTo(GateState.LOCKED)
+        assertThat(f.controller.state.value.isUnlocked).isFalse()
+        assertThat(runCatching { f.controller.withUnlockedAccess { } }.isFailure).isTrue()
+
+        f.providerGate = null
+        assertThat(f.controller.unlock()).isEqualTo(UnlockResult.Unlocked)
+        assertThat(f.controller.state.value.isUnlocked).isTrue()
+    }
+
+    @Test
+    fun backgroundDuringProviderPromptIgnoresStaleSuccessAndAllowsFreshUnlock() = runTest {
+        val f = ControllerFixture()
+        val pending = CompletableDeferred<Unit>()
+        f.providerGate = pending
+        f.nextResult = AuthAttemptResult.Success
+        var staleResult: UnlockResult? = null
+        val inFlight = launch { staleResult = f.controller.unlock() }
+        runCurrent()
+        assertThat(f.controller.state.value.authenticating).isTrue()
+
+        f.controller.onAppBackgrounded()
+        assertThat(f.controller.state.value.gateState).isEqualTo(GateState.LOCKED)
+        assertThat(f.controller.state.value.authenticating).isFalse()
+        assertThat(f.controller.state.value.message).isNull()
+
+        pending.complete(Unit)
+        inFlight.join()
+        assertThat(staleResult).isEqualTo(UnlockResult.Cancelled)
+        assertThat(f.controller.state.value.gateState).isEqualTo(GateState.LOCKED)
+        assertThat(f.controller.state.value.isUnlocked).isFalse()
+
+        f.providerGate = null
+        assertThat(f.controller.unlock()).isEqualTo(UnlockResult.Unlocked)
+        assertThat(f.controller.state.value.isUnlocked).isTrue()
     }
 
     @Test

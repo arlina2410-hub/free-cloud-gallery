@@ -7,6 +7,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.fcg.app.AppContainer
 import com.fcg.app.platform.BackupAuthController
+import com.fcg.app.platform.BackupAuthUiState
 import com.fcg.core.data.ArchiveReconstructionService
 import com.fcg.core.data.ArchiveScanRepository
 import com.fcg.core.data.BackupCoordinator
@@ -14,6 +15,7 @@ import com.fcg.core.data.BackupQueueRepository
 import com.fcg.core.data.BackupRuleRepository
 import com.fcg.core.data.CacheEntryState
 import com.fcg.core.data.CacheFetchResult
+import com.fcg.core.data.CacheUsage
 import com.fcg.core.data.DeleteRemoteEnqueueResult
 import com.fcg.core.data.DestinationRepository
 import com.fcg.core.data.LocalMediaRepository
@@ -89,13 +91,13 @@ class BackupViewModel(
     private val localContentAccess: LocalContentAccess,
     private val authController: BackupAuthController,
     private val schedulerKick: () -> Unit = {},
+    private val clearThumbnailCaches: () -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(
         BackupUiState(
             gate = authController.state.value,
-            cacheUsage = remoteMediaCache.usage(),
         ),
     )
     val state: StateFlow<BackupUiState> = _state.asStateFlow()
@@ -106,64 +108,74 @@ class BackupViewModel(
     private var rawWork: List<com.fcg.core.model.WorkItem> = emptyList()
     private var messageCounter: Long = 0L
     private var viewerFetchJob: Job? = null
+    private var manualConfirmJob: Job? = null
+    private var restoreConfirmJob: Job? = null
+    private var restoreJob: Job? = null
+    private var authRefreshJob: Job? = null
+    private val protectedJobs = mutableSetOf<Job>()
+    private var protectedGeneration: Long = 0L
     private var lastGalleryUnlocked: Boolean = false
+    private var destinationsVersion: Long = 0L
+    private var rulesVersion: Long = 0L
+    private var foldersVersion: Long = 0L
+    private var queueRawVersion: Long = 0L
+    private var queueControlVersion: Long = 0L
+    private var queueViewVersion: Long = 0L
+    private var galleryVersion: Long = 0L
+    private var allRecordsVersion: Long = 0L
+    private var recoveryVersion: Long = 0L
+    private var cacheVersion: Long = 0L
 
     init {
         viewModelScope.launch {
             destinationRepository.observeAll().collect { destinations ->
-                _state.update { it.copy(destinations = destinations) }
+                if (!isGalleryUnlocked()) return@collect
+                destinationsVersion++
+                _state.update { if (it.gate.isUnlocked) it.copy(destinations = destinations) else it }
             }
         }
         viewModelScope.launch {
             remoteBackupRepository.observeConfirmed().collect { records ->
+                if (!isGalleryUnlocked()) return@collect
+                val generation = protectedGeneration
+                galleryVersion++
                 confirmedRecords = records
                 val localIds = withContext(ioDispatcher) {
                     runCatching { localMediaRepository.getAll().mapTo(HashSet()) { it.id } }.getOrDefault(emptySet())
                 }
-                if (isGalleryUnlocked()) {
-                    publishGallery(localIds)
-                }
+                publishGallery(localIds, generation)
             }
         }
         viewModelScope.launch {
             queueRepository.observeAll().collect { work ->
+                if (!isGalleryUnlocked()) {
+                    rawWork = emptyList()
+                    queueRawVersion++
+                    return@collect
+                }
+                val generation = protectedGeneration
+                queueRawVersion++
                 rawWork = work
-                refreshQueueView()
+                refreshQueueView(generation, queueRawVersion)
             }
         }
         viewModelScope.launch {
             remoteMediaCache.state.collect { cacheStates ->
+                if (!isGalleryUnlocked()) return@collect
+                val usage = remoteMediaCache.usage()
+                cacheVersion++
                 _state.update { current ->
-                    if (isGalleryUnlocked() || current.remoteViewer == null) {
-                        current.copy(
-                            cacheStates = if (isGalleryUnlocked()) cacheStates else emptyMap(),
-                            cacheUsage = remoteMediaCache.usage(),
-                        )
+                    if (current.gate.isUnlocked) {
+                        current.copy(cacheStates = cacheStates, cacheUsage = usage)
                     } else {
-                        current.copy(cacheStates = emptyMap(), cacheUsage = remoteMediaCache.usage())
+                        current
                     }
                 }
             }
         }
         viewModelScope.launch {
-            authController.state.collect { auth ->
-                _state.update { it.copy(gate = auth) }
-                val unlocked = auth.isUnlocked
-                if (unlocked != lastGalleryUnlocked) {
-                    lastGalleryUnlocked = unlocked
-                    if (unlocked) {
-                        restoreProtectedState()
-                    } else {
-                        clearProtectedState()
-                    }
-                }
-            }
+            authController.state.collect { auth -> syncGateState(auth) }
         }
-        refreshAuthStatus()
-        refreshRules()
-        refreshFolders()
-        refreshQueueState()
-        refreshCacheUsage()
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -172,29 +184,18 @@ class BackupViewModel(
 
     fun refreshForResume() {
         authController.refresh()
-        refreshAuthStatus()
-        refreshRules()
-        refreshFolders()
-        refreshQueueState()
-        refreshCacheUsage()
         if (isGalleryUnlocked()) {
-            refreshBackupGallery()
-            loadRecovery()
+            lastGalleryUnlocked = true
+            _state.update { it.copy(gate = authController.state.value) }
+            restoreProtectedState()
+        } else {
+            clearProtectedState()
         }
     }
 
     /** Re-evaluates local auth gate state so idle timeout/lockout expiry is reflected promptly. */
     fun refreshLocalAuthState() {
         authController.refresh()
-    }
-
-    private fun refreshFolders() {
-        viewModelScope.launch {
-            val folders = withContext(ioDispatcher) {
-                runCatching { localMediaRepository.folderSummaries() }.getOrDefault(emptyList())
-            }
-            _state.update { it.copy(folders = folders) }
-        }
     }
 
     fun dismissMessage(id: Long) {
@@ -217,29 +218,64 @@ class BackupViewModel(
     // ---------------------------------------------------------------------------------------------
 
     fun refreshAuthStatus() {
-        if (_state.value.auth.refreshing) return
-        viewModelScope.launch {
-            _state.update { it.copy(auth = it.auth.copy(refreshing = true, error = null)) }
-            when (val result = gateway.authStatus()) {
-                is GatewayResult.Success -> applyAuthStatus(result.value)
-                is GatewayResult.Failure -> _state.update {
-                    it.copy(
-                        auth = it.auth.copy(
-                            refreshing = false,
-                            error = errorText(result.error),
-                        ),
-                    )
+        if (!isGalleryUnlocked()) {
+            scrubLockedAuthState()
+            return
+        }
+        if (_state.value.auth.refreshing || authRefreshJob?.isActive == true) return
+        val generation = protectedGeneration
+        authRefreshJob = launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            _state.update { current ->
+                if (!current.gate.isUnlocked || generation != protectedGeneration) current
+                else current.copy(auth = current.auth.copy(refreshing = true, error = null))
+            }
+            val result = try {
+                gateway.authStatus()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (!canPublish(generation)) return@launchProtected
+            when (result) {
+                is GatewayResult.Success -> applyAuthStatus(result.value, generation)
+                is GatewayResult.Failure -> _state.update { current ->
+                    when {
+                        !current.gate.isUnlocked -> current.copy(auth = lockedAuthState())
+                        generation != protectedGeneration -> current
+                        else -> current.copy(
+                            auth = current.auth.copy(
+                                refreshing = false,
+                                error = errorText(result.error),
+                            ),
+                        )
+                    }
+                }
+                null -> _state.update { current ->
+                    when {
+                        !current.gate.isUnlocked -> current.copy(auth = lockedAuthState())
+                        generation != protectedGeneration -> current
+                        else -> current.copy(
+                            auth = current.auth.copy(
+                                refreshing = false,
+                                error = "Telegram status could not be read.",
+                            ),
+                        )
+                    }
                 }
             }
         }
     }
 
     fun beginAuthorization() {
+        if (!galleryGuard()) return
         runAuthCommand(submittingState = true) { gateway.beginAuthorization() }
     }
 
     /** Sensitive input is passed transiently to the gateway and never stored in UI state or logs. */
     fun submitPhoneNumber(phoneNumber: String) {
+        if (!galleryGuard()) return
         if (phoneNumber.isBlank()) {
             _state.update { it.copy(auth = it.auth.copy(error = "Enter a phone number to continue.")) }
             return
@@ -249,6 +285,7 @@ class BackupViewModel(
 
     /** Sensitive input is passed transiently to the gateway and never stored in UI state or logs. */
     fun submitVerificationCode(code: String) {
+        if (!galleryGuard()) return
         if (code.isBlank()) {
             _state.update { it.copy(auth = it.auth.copy(error = "Enter the verification code.")) }
             return
@@ -258,6 +295,7 @@ class BackupViewModel(
 
     /** Sensitive input is passed transiently to the gateway and never stored in UI state or logs. */
     fun submitPassword(password: String) {
+        if (!galleryGuard()) return
         if (password.isBlank()) {
             _state.update { it.copy(auth = it.auth.copy(error = "Enter the Telegram password.")) }
             return
@@ -266,25 +304,74 @@ class BackupViewModel(
     }
 
     fun cancelAuthorization() {
+        if (!galleryGuard()) return
         runAuthCommand { gateway.cancelAuthorization() }
     }
 
     /**
-     * Disconnects the local FCG session. Remote media is never deleted by logout; the UI obtains
-     * explicit confirmation before calling this method.
+     * Disconnects the local FCG session and applies the fail-closed logout lifecycle: the Backup
+     * gate is locked, protected UI/in-memory state and caches are cleared, and the UI never claims
+     * that remote backups were deleted. Local session deletion remains the gateway's contract and
+     * happens even when remote logout cannot be confirmed.
      */
     fun logout() {
+        if (!galleryGuard()) return
+        if (_state.value.auth.submitting) return
         viewModelScope.launch {
+            if (!isGalleryUnlocked()) return@launch
             _state.update { it.copy(auth = it.auth.copy(submitting = true, error = null)) }
-            when (val result = gateway.logout()) {
-                is GatewayResult.Success -> {
-                    applyAuthStatus(result.value)
-                    showMessage("Disconnected locally. Remote backups were not deleted.")
-                }
-                is GatewayResult.Failure -> _state.update {
-                    it.copy(auth = it.auth.copy(submitting = false, error = errorText(result.error)))
-                }
+            // Fail closed immediately: lock the gate and clear protected in-memory/UI state and
+            // app-private caches before awaiting the gateway. The local session deletion happens
+            // in the gateway even if remote logout cannot be confirmed.
+            authController.lock()
+            clearProtectedState()
+            try {
+                remoteMediaCache.clear()
+            } catch (_: Exception) {
+                // Cache clearing failure must not prevent local session teardown or lock/clear.
             }
+            try {
+                clearThumbnailCaches()
+            } catch (_: Exception) {
+                // Thumbnail cache clearing is best-effort; protected state is already locked/cleared.
+            }
+            val outcome: Result<GatewayResult<AuthStatus>> = try {
+                Result.success(gateway.logout())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Result.failure(IllegalStateException("Logout failed"))
+            }
+            outcome.fold(
+                onSuccess = { result ->
+                    when (result) {
+                        is GatewayResult.Success -> {
+                            applyAuthStatus(result.value)
+                            val unconfirmed = result.value.safeDetail
+                                ?.contains("could not be confirmed", ignoreCase = true) == true
+                            showMessage(
+                                if (unconfirmed) {
+                                    "Disconnected locally; remote logout could not be confirmed. Remote backups were not deleted."
+                                } else {
+                                    "Disconnected locally. Remote backups were not deleted."
+                                },
+                            )
+                        }
+                        is GatewayResult.Failure -> {
+                            _state.update { it.copy(auth = lockedAuthState()) }
+                            showMessage(
+                                "Disconnected locally; remote logout could not be confirmed (${errorText(result.error)}). Remote backups were not deleted.",
+                            )
+                        }
+                    }
+                },
+                onFailure = {
+                    _state.update { it.copy(auth = lockedAuthState()) }
+                    showMessage(
+                        "Disconnected locally; remote logout could not be confirmed. Remote backups were not deleted.",
+                    )
+                },
+            )
         }
     }
 
@@ -293,31 +380,46 @@ class BackupViewModel(
         command: suspend () -> GatewayResult<AuthStatus>,
     ) {
         if (_state.value.auth.submitting) return
-        viewModelScope.launch {
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation) || _state.value.auth.submitting) return@launchProtected
             _state.update {
-                it.copy(auth = it.auth.copy(submitting = submittingState, error = null))
+                if (!it.gate.isUnlocked || generation != protectedGeneration) it
+                else it.copy(auth = it.auth.copy(submitting = submittingState, error = null))
             }
-            when (val result = command()) {
-                is GatewayResult.Success -> applyAuthStatus(result.value)
-                is GatewayResult.Failure -> _state.update {
-                    it.copy(auth = it.auth.copy(submitting = false, error = errorText(result.error)))
+            val result = command()
+            if (!canPublish(generation)) return@launchProtected
+            when (result) {
+                is GatewayResult.Success -> applyAuthStatus(result.value, generation)
+                is GatewayResult.Failure -> _state.update { current ->
+                    when {
+                        !current.gate.isUnlocked -> current.copy(auth = lockedAuthState())
+                        generation != protectedGeneration -> current
+                        else -> current.copy(
+                            auth = current.auth.copy(submitting = false, error = errorText(result.error)),
+                        )
+                    }
                 }
             }
         }
     }
 
-    private fun applyAuthStatus(status: AuthStatus) {
-        _state.update {
-            it.copy(
-                auth = AuthUiState(
-                    state = status.state,
-                    accountRef = status.accountRef,
-                    safeDetail = status.safeDetail,
-                    refreshing = false,
-                    submitting = false,
-                    error = null,
-                ),
-            )
+    private fun applyAuthStatus(status: AuthStatus, expectedGeneration: Long? = null) {
+        _state.update { current ->
+            when {
+                !current.gate.isUnlocked -> current.copy(auth = lockedAuthState())
+                expectedGeneration != null && expectedGeneration != protectedGeneration -> current
+                else -> current.copy(
+                    auth = AuthUiState(
+                        state = status.state,
+                        accountRef = status.accountRef,
+                        safeDetail = status.safeDetail,
+                        refreshing = false,
+                        submitting = false,
+                        error = null,
+                    ),
+                )
+            }
         }
     }
 
@@ -326,13 +428,22 @@ class BackupViewModel(
     // ---------------------------------------------------------------------------------------------
 
     fun refreshDestinations() {
+        if (!galleryGuard()) return
         if (_state.value.destinationsRefreshing) return
-        viewModelScope.launch {
-            _state.update { it.copy(destinationsRefreshing = true, destinationsError = null) }
+        destinationsVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            destinationsVersion++
+            _state.update {
+                if (it.gate.isUnlocked) it.copy(destinationsRefreshing = true, destinationsError = null) else it
+            }
             when (val result = destinationRepository.refreshFromGateway()) {
                 is GatewayResult.Success -> {
+                    if (!canPublish(generation)) return@launchProtected
+                    destinationsVersion++
                     _state.update {
-                        it.copy(
+                        if (!it.gate.isUnlocked) it else it.copy(
                             destinations = result.value,
                             destinationsRefreshing = false,
                             destinationsError = null,
@@ -345,8 +456,10 @@ class BackupViewModel(
                     }
                 }
                 is GatewayResult.Failure -> {
+                    if (!canPublish(generation)) return@launchProtected
+                    destinationsVersion++
                     _state.update {
-                        it.copy(
+                        if (!it.gate.isUnlocked) it else it.copy(
                             destinationsRefreshing = false,
                             destinationsError = errorText(result.error),
                         )
@@ -363,20 +476,36 @@ class BackupViewModel(
     }
 
     fun selectDestination(destinationId: DestinationId) {
+        if (!galleryGuard()) return
         if (_state.value.selectingDestinationId != null) return
-        viewModelScope.launch {
-            _state.update { it.copy(selectingDestinationId = destinationId.value) }
+        destinationsVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            destinationsVersion++
+            _state.update {
+                if (it.gate.isUnlocked) it.copy(selectingDestinationId = destinationId.value) else it
+            }
             val validation = try {
                 destinationRepository.selectActiveDestination(destinationId)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                _state.update { it.copy(selectingDestinationId = null) }
-                showMessage("The destination could not be verified.")
-                return@launch
+                if (canPublish(generation)) {
+                    destinationsVersion++
+                    _state.update {
+                        if (it.gate.isUnlocked) it.copy(selectingDestinationId = null) else it
+                    }
+                    showMessage("The destination could not be verified.")
+                }
+                return@launchProtected
             }
+            if (!canPublish(generation)) return@launchProtected
+            val destinations = protectedQuery(emptyList<BackupDestination>()) { destinationRepository.getAll() }
+            if (!canPublish(generation)) return@launchProtected
+            destinationsVersion++
             _state.update {
-                it.copy(destinations = destinationRepository.getAll(), selectingDestinationId = null)
+                if (!it.gate.isUnlocked) it else it.copy(destinations = destinations, selectingDestinationId = null)
             }
             if (validation.selectable) {
                 showMessage("Destination selected for new backups after verification.")
@@ -391,29 +520,45 @@ class BackupViewModel(
     // ---------------------------------------------------------------------------------------------
 
     fun refreshRules() {
-        viewModelScope.launch {
-            _state.update { it.copy(rulesLoading = true) }
-            val rules = runCatching { ruleRepository.getRules() }.getOrDefault(emptyList())
-            _state.update { it.copy(rules = rules, rulesLoading = false) }
+        if (!galleryGuard()) return
+        rulesVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            rulesVersion++
+            _state.update { if (it.gate.isUnlocked) it.copy(rulesLoading = true) else it }
+            val rules = protectedQuery(emptyList<BackupRule>()) { ruleRepository.getRules() }
+            if (!canPublish(generation)) return@launchProtected
+            rulesVersion++
+            _state.update {
+                if (it.gate.isUnlocked) it.copy(rules = rules, rulesLoading = false) else it
+            }
         }
     }
 
     fun saveRule(rule: BackupRule, userConfirmedEnable: Boolean) {
-        viewModelScope.launch {
+        if (!galleryGuard()) return
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
             val saved = try {
                 ruleRepository.saveRule(rule, userConfirmedEnable = userConfirmedEnable)
             } catch (_: IllegalArgumentException) {
-                showMessage("Confirm enabling the rule before saving it.")
-                return@launch
+                if (canPublish(generation)) showMessage("Confirm enabling the rule before saving it.")
+                return@launchProtected
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                showMessage("The backup rule could not be saved.")
-                return@launch
+                if (canPublish(generation)) showMessage("The backup rule could not be saved.")
+                return@launchProtected
             }
-            _state.update { it.copy(rules = ruleRepository.getRules()) }
+            if (!canPublish(generation)) return@launchProtected
+            val rules = protectedQuery(emptyList<BackupRule>()) { ruleRepository.getRules() }
+            if (!canPublish(generation)) return@launchProtected
+            rulesVersion++
+            _state.update { if (it.gate.isUnlocked) it.copy(rules = rules) else it }
             if (saved.enabled && saved.includeExistingMedia && userConfirmedEnable) {
-                ingestExistingMedia(trigger = "the confirmed rule")
+                ingestExistingMedia(trigger = "the confirmed rule", generation = generation)
             } else {
                 showMessage(if (saved.enabled) "Rule saved and enabled." else "Rule saved. Automatic backup is off for this rule.")
             }
@@ -421,25 +566,32 @@ class BackupViewModel(
     }
 
     fun setRuleEnabled(ruleId: BackupRuleId, enabled: Boolean, userConfirmed: Boolean) {
-        viewModelScope.launch {
+        if (!galleryGuard()) return
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
             val updated = try {
                 ruleRepository.setEnabled(ruleId, enabled, userConfirmed)
             } catch (_: IllegalArgumentException) {
-                showMessage("Enabling this rule requires explicit confirmation.")
-                return@launch
+                if (canPublish(generation)) showMessage("Enabling this rule requires explicit confirmation.")
+                return@launchProtected
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                showMessage("The backup rule could not be updated.")
-                return@launch
+                if (canPublish(generation)) showMessage("The backup rule could not be updated.")
+                return@launchProtected
             }
+            if (!canPublish(generation)) return@launchProtected
             if (updated == null) {
                 showMessage("The backup rule was not found.")
-                return@launch
+                return@launchProtected
             }
-            _state.update { it.copy(rules = ruleRepository.getRules()) }
+            val rules = protectedQuery(emptyList<BackupRule>()) { ruleRepository.getRules() }
+            if (!canPublish(generation)) return@launchProtected
+            rulesVersion++
+            _state.update { if (it.gate.isUnlocked) it.copy(rules = rules) else it }
             if (enabled && updated.includeExistingMedia && userConfirmed) {
-                ingestExistingMedia(trigger = "the confirmed rule")
+                ingestExistingMedia(trigger = "the confirmed rule", generation = generation)
             } else {
                 showMessage(if (enabled) "Rule enabled." else "Rule disabled.")
             }
@@ -447,27 +599,38 @@ class BackupViewModel(
     }
 
     fun deleteRule(ruleId: BackupRuleId) {
-        viewModelScope.launch {
+        if (!galleryGuard()) return
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
             val deleted = ruleRepository.deleteRule(ruleId)
-            _state.update { it.copy(rules = ruleRepository.getRules()) }
+            if (!canPublish(generation)) return@launchProtected
+            val rules = protectedQuery(emptyList<BackupRule>()) { ruleRepository.getRules() }
+            if (!canPublish(generation)) return@launchProtected
+            rulesVersion++
+            _state.update { if (it.gate.isUnlocked) it.copy(rules = rules) else it }
             showMessage(if (deleted) "Rule deleted." else "The backup rule was not found.")
         }
     }
 
     /** Explicit opt-in pass over existing media for rules that opted into existing media. */
     fun runExistingMediaOptIn() {
-        viewModelScope.launch { ingestExistingMedia(trigger = "existing media") }
+        if (!galleryGuard()) return
+        val generation = protectedGeneration
+        launchProtected { ingestExistingMedia(trigger = "existing media", generation = generation) }
     }
 
-    private suspend fun ingestExistingMedia(trigger: String) {
+    private suspend fun ingestExistingMedia(trigger: String, generation: Long) {
+        if (!canPublish(generation)) return
         val outcome = try {
             withContext(ioDispatcher) { autoBackupIngestionService.ingestExistingOptIn() }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            showMessage("Automatic backup could not evaluate $trigger.")
+            if (canPublish(generation)) showMessage("Automatic backup could not evaluate $trigger.")
             return
         }
+        if (!canPublish(generation)) return
         if (outcome.enqueued > 0) schedulerKick()
         showMessage(formatIngestionMessage(outcome))
     }
@@ -498,13 +661,19 @@ class BackupViewModel(
     // ---------------------------------------------------------------------------------------------
 
     fun prepareManualBackup(localIds: Set<LocalMediaId>) {
+        if (!galleryGuard()) return
         if (localIds.isEmpty()) {
             showMessage("Select local items to back up.")
             return
         }
-        viewModelScope.launch {
-            val items = localIds.mapNotNull { id -> localMediaRepository.getById(id) }
-            val destination = destinationRepository.getActive()
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val items = protectedQuery(emptyList<LocalMediaItem>()) {
+                localIds.mapNotNull { id -> localMediaRepository.getById(id) }
+            }
+            val destination = protectedQuery<BackupDestination?>(null) { destinationRepository.getActive() }
+            if (!canPublish(generation)) return@launchProtected
             val destinationProblem = when {
                 destination == null -> "No active backup destination. Connect Telegram and select a destination first."
                 !destination.canAcceptNewWork ->
@@ -524,10 +693,10 @@ class BackupViewModel(
             }
             if (planned.isEmpty()) {
                 showMessage("The selected local items are no longer in the catalogue.")
-                return@launch
+                return@launchProtected
             }
             _state.update {
-                it.copy(
+                if (!it.gate.isUnlocked || generation != protectedGeneration) it else it.copy(
                     manualBackup = ManualBackupUiState(
                         items = planned,
                         destination = destination,
@@ -539,7 +708,9 @@ class BackupViewModel(
     }
 
     fun updateManualBackupPolicy(networkPolicy: NetworkPolicy, chargingOnly: Boolean) {
+        if (!galleryGuard()) return
         _state.update { current ->
+            if (!current.gate.isUnlocked) return@update current
             val plan = current.manualBackup ?: return@update current
             if (plan.queueing || plan.finished) return@update current
             current.copy(manualBackup = plan.copy(networkPolicy = networkPolicy, chargingOnly = chargingOnly))
@@ -547,16 +718,29 @@ class BackupViewModel(
     }
 
     fun confirmManualBackup() {
-        val plan = _state.value.manualBackup ?: return
-        if (plan.queueing || plan.finished) return
-        val destination = plan.destination
-        if (destination == null || !destination.canAcceptNewWork) {
-            showMessage(plan.destinationProblem ?: "No active verified destination is available.")
+        if (!galleryGuard()) return
+        val initialPlan = _state.value.manualBackup ?: return
+        if (initialPlan.queueing || initialPlan.finished) return
+        val initialDestination = initialPlan.destination
+        if (initialDestination == null || !initialDestination.canAcceptNewWork) {
+            showMessage(initialPlan.destinationProblem ?: "No active verified destination is available.")
             return
         }
-        viewModelScope.launch {
+        manualConfirmJob?.cancel()
+        val generation = protectedGeneration
+        manualConfirmJob = launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val plan = _state.value.manualBackup ?: return@launchProtected
+            if (plan.queueing || plan.finished) return@launchProtected
+            val destination = plan.destination
+            if (destination == null || !destination.canAcceptNewWork) {
+                showMessage(plan.destinationProblem ?: "No active verified destination is available.")
+                return@launchProtected
+            }
             _state.update { current ->
+                if (!current.gate.isUnlocked || generation != protectedGeneration) return@update current
                 val currentPlan = current.manualBackup ?: return@update current
+                if (currentPlan.queueing || currentPlan.finished) return@update current
                 current.copy(manualBackup = currentPlan.copy(queueing = true))
             }
             val updatedItems = ArrayList<ManualBackupItemUi>()
@@ -564,16 +748,29 @@ class BackupViewModel(
             var already = 0
             var rejected = 0
             for (entry in plan.items) {
+                if (!canPublish(generation)) return@launchProtected
+                val activePlan = _state.value.manualBackup ?: return@launchProtected
+                // Revalidate the live plan before each irreversible enqueue step.
+                if (!activePlan.queueing ||
+                    activePlan.finished ||
+                    activePlan.destination?.id != destination.id ||
+                    activePlan.networkPolicy != plan.networkPolicy ||
+                    activePlan.chargingOnly != plan.chargingOnly ||
+                    activePlan.items.map { it.item.id } != plan.items.map { it.item.id }
+                ) {
+                    return@launchProtected
+                }
                 if (entry.preflight !is PreflightOutcome.Ready || entry.result != null) {
                     updatedItems += entry
                     continue
                 }
+                if (!canPublish(generation)) return@launchProtected
                 val result = try {
                     backupCoordinator.queueManualUpload(
                         localMediaId = entry.item.id,
                         destinationId = destination.id,
-                        networkPolicy = plan.networkPolicy,
-                        chargingOnly = plan.chargingOnly,
+                        networkPolicy = activePlan.networkPolicy,
+                        chargingOnly = activePlan.chargingOnly,
                         explicitNewVersionNonce = null,
                     )
                 } catch (cancelled: CancellationException) {
@@ -584,6 +781,7 @@ class BackupViewModel(
                         "The item could not be queued",
                     )
                 }
+                if (!canPublish(generation)) return@launchProtected
                 when (result) {
                     is UploadEnqueueResult.Enqueued -> {
                         queued++
@@ -604,10 +802,12 @@ class BackupViewModel(
                     }
                 }
                 _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) return@update current
                     val currentPlan = current.manualBackup ?: return@update current
                     current.copy(manualBackup = currentPlan.copy(items = updatedItems.toList()))
                 }
             }
+            if (!canPublish(generation)) return@launchProtected
             if (queued > 0) schedulerKick()
             val summary = buildString {
                 append("Queued $queued item(s) for backup.")
@@ -616,6 +816,7 @@ class BackupViewModel(
                 append(" Originals are uploaded unchanged; nothing is compressed or split.")
             }
             _state.update { current ->
+                if (!current.gate.isUnlocked || generation != protectedGeneration) return@update current
                 val currentPlan = current.manualBackup ?: return@update current
                 current.copy(
                     manualBackup = currentPlan.copy(
@@ -631,57 +832,99 @@ class BackupViewModel(
     }
 
     fun dismissManualBackup() {
+        if (!galleryGuard()) return
         val plan = _state.value.manualBackup ?: return
         if (plan.queueing) return
-        _state.update { it.copy(manualBackup = null) }
+        _state.update { current ->
+            if (!current.gate.isUnlocked) current else current.copy(manualBackup = null)
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
     // T06 — Queue controls and truthful progress
     // ---------------------------------------------------------------------------------------------
 
-    private suspend fun refreshQueueView() {
-        val locals = withContext(ioDispatcher) {
-            runCatching { localMediaRepository.getAll() }.getOrDefault(emptyList())
-        }
-        val remote = withContext(ioDispatcher) {
-            runCatching { remoteBackupRepository.getAll() }.getOrDefault(emptyList())
-        }
-        localNames = locals.associate { it.id to it.displayName }
-        allRecords = remote
-        val ui = rawWork.map { item ->
+    private suspend fun refreshQueueView(generation: Long, rawVersion: Long) {
+        if (!canPublish(generation)) return
+        val work = rawWork
+        val locals = protectedQuery(emptyList<LocalMediaItem>()) { localMediaRepository.getAll() }
+        if (!canPublish(generation)) return
+        val remote = protectedQuery(emptyList<RemoteBackupRecord>()) { remoteBackupRepository.getAll() }
+        if (!canPublish(generation)) return
+        if (rawVersion != queueRawVersion) return
+        val names = locals.associate { it.id to it.displayName }
+        val ui = work.map { item ->
             WorkUiMapping.toUi(
                 item = item,
-                localName = item.localMediaId?.let { localNames[it] },
+                localName = item.localMediaId?.let { names[it] },
                 remoteName = item.remoteBackupId
                     ?.let { id -> remote.firstOrNull { it.id == id }?.originalDisplayName },
             )
         }.sortedByDescending { it.item.updatedAtMillis }
-        _state.update { it.copy(workItems = ui) }
+        localNames = names
+        allRecordsVersion++
+        allRecords = remote
+        queueViewVersion++
+        _state.update {
+            if (!it.gate.isUnlocked || generation != protectedGeneration) it else it.copy(workItems = ui)
+        }
     }
 
     fun refreshQueueState() {
-        viewModelScope.launch {
-            val paused = runCatching { queueRepository.isPaused() }.getOrDefault(false)
-            _state.update { it.copy(queuePaused = paused) }
+        if (!galleryGuard()) return
+        queueControlVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val paused = try {
+                withContext(ioDispatcher) { queueRepository.isPaused() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (!canPublish(generation)) return@launchProtected
+            queueControlVersion++
+            _state.update {
+                if (!it.gate.isUnlocked) it else it.copy(queuePaused = paused)
+            }
         }
     }
 
     fun pauseQueue() {
+        if (!galleryGuard()) return
         if (_state.value.queueBusy) return
-        viewModelScope.launch {
-            _state.update { it.copy(queueBusy = true) }
+        queueControlVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            queueControlVersion++
+            _state.update { if (it.gate.isUnlocked) it.copy(queueBusy = true) else it }
             val paused = try {
                 queueRepository.pauseAll()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                _state.update { it.copy(queueBusy = false) }
-                showMessage("The queue could not be paused.")
-                return@launch
+                if (canPublish(generation)) {
+                    queueControlVersion++
+                    _state.update { if (it.gate.isUnlocked) it.copy(queueBusy = false) else it }
+                    showMessage("The queue could not be paused.")
+                }
+                return@launchProtected
             }
-            val isPaused = runCatching { queueRepository.isPaused() }.getOrDefault(true)
-            _state.update { it.copy(queuePaused = isPaused, queueBusy = false) }
+            if (!canPublish(generation)) return@launchProtected
+            val isPaused = try {
+                withContext(ioDispatcher) { queueRepository.isPaused() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                true
+            }
+            if (!canPublish(generation)) return@launchProtected
+            queueControlVersion++
+            _state.update {
+                if (!it.gate.isUnlocked) it else it.copy(queuePaused = isPaused, queueBusy = false)
+            }
             showMessage(
                 "Queue paused. $paused waiting item(s) moved to Paused. Items already transferring finish their current step; no new item starts.",
             )
@@ -689,34 +932,58 @@ class BackupViewModel(
     }
 
     fun resumeQueue() {
+        if (!galleryGuard()) return
         if (_state.value.queueBusy) return
-        viewModelScope.launch {
-            _state.update { it.copy(queueBusy = true) }
+        queueControlVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            queueControlVersion++
+            _state.update { if (it.gate.isUnlocked) it.copy(queueBusy = true) else it }
             val resumed = try {
                 queueRepository.resumeAll()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                _state.update { it.copy(queueBusy = false) }
-                showMessage("The queue could not be resumed.")
-                return@launch
+                if (canPublish(generation)) {
+                    queueControlVersion++
+                    _state.update { if (it.gate.isUnlocked) it.copy(queueBusy = false) else it }
+                    showMessage("The queue could not be resumed.")
+                }
+                return@launchProtected
             }
-            val isPaused = runCatching { queueRepository.isPaused() }.getOrDefault(false)
-            _state.update { it.copy(queuePaused = isPaused, queueBusy = false) }
+            if (!canPublish(generation)) return@launchProtected
+            val isPaused = try {
+                withContext(ioDispatcher) { queueRepository.isPaused() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (!canPublish(generation)) return@launchProtected
+            queueControlVersion++
+            _state.update {
+                if (!it.gate.isUnlocked) it else it.copy(queuePaused = isPaused, queueBusy = false)
+            }
             if (!isPaused) schedulerKick()
             showMessage("Queue resumed. $resumed paused item(s) returned to the queue.")
         }
     }
 
     fun retryWork(id: WorkItemId) {
-        viewModelScope.launch {
-            when (val result = try {
+        if (!galleryGuard()) return
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val result = try {
                 queueRepository.retry(id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 null
-            }) {
+            }
+            if (!canPublish(generation)) return@launchProtected
+            when (result) {
                 is WorkControlResult.Updated -> {
                     schedulerKick()
                     showMessage("Item returned to the queue for retry.")
@@ -729,14 +996,19 @@ class BackupViewModel(
     }
 
     fun cancelWork(id: WorkItemId) {
-        viewModelScope.launch {
-            when (val result = try {
+        if (!galleryGuard()) return
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val result = try {
                 queueRepository.cancel(id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 null
-            }) {
+            }
+            if (!canPublish(generation)) return@launchProtected
+            when (result) {
                 is WorkControlResult.Updated -> {
                     schedulerKick()
                     showMessage("Work item cancelled. It will not be retried.")
@@ -755,18 +1027,16 @@ class BackupViewModel(
     fun unlockBackupGallery() {
         if (authController.state.value.authenticating) return
         viewModelScope.launch {
-            val result = try {
+            try {
                 authController.unlock()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                UnlockResult.ProviderUnavailable
+                // The controller has failed closed; syncGateState below publishes its locked state.
             }
-            if (result is UnlockResult.Unlocked) {
-                restoreProtectedState()
-                refreshBackupGallery()
-                loadRecovery()
-            }
+            // Publish the final gate state/message for every outcome (unlocked, cancelled, failed,
+            // locked out or provider unavailable) and restore protected state only when unlocked.
+            syncGateState(authController.state.value)
         }
     }
 
@@ -786,41 +1056,261 @@ class BackupViewModel(
 
     private fun galleryGuard(): Boolean {
         if (isGalleryUnlocked()) return true
+        clearProtectedState()
         showMessage("Backup Gallery is locked. Unlock with your device screen lock first.")
         return false
     }
 
-    private fun clearProtectedState() {
-        viewerFetchJob?.cancel()
-        viewerFetchJob = null
-        _state.update {
-            it.copy(
-                confirmedBackups = emptyList(),
-                backupGalleryLoading = false,
-                backupGalleryLoadedOnce = false,
-                backupQuery = BackupGalleryQuery(),
-                backupSelectionMode = false,
-                selectedBackupIds = emptySet(),
-                backupDetailsId = null,
-                remoteViewer = null,
-                restorePlan = null,
-                restoreOutcomes = emptyMap(),
-                recovery = RecoveryUiState(),
-                cacheStates = emptyMap(),
-            )
+    private fun canPublish(generation: Long): Boolean {
+        if (generation != protectedGeneration) return false
+        if (isGalleryUnlocked()) return true
+        clearProtectedState()
+        return false
+    }
+
+    private fun launchProtected(block: suspend () -> Unit): Job {
+        val job = viewModelScope.launch { block() }
+        synchronized(protectedJobs) { protectedJobs += job }
+        job.invokeOnCompletion {
+            synchronized(protectedJobs) { protectedJobs -= job }
         }
+        return job
+    }
+
+    private suspend fun <T> protectedQuery(fallback: T, query: suspend () -> T): T =
+        try {
+            withContext(ioDispatcher) { query() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            fallback
+        }
+
+    private fun syncGateState(auth: BackupAuthUiState) {
+        val wasUnlocked = lastGalleryUnlocked
+        if (auth.isUnlocked) {
+            lastGalleryUnlocked = true
+            _state.update { it.copy(gate = auth) }
+            if (!wasUnlocked) restoreProtectedState()
+        } else if (wasUnlocked || _state.value.gate.isUnlocked) {
+            clearProtectedState()
+        } else {
+            _state.update { it.copy(gate = auth, auth = lockedAuthState()) }
+        }
+    }
+
+    private fun lockedAuthState(): AuthUiState = AuthUiState()
+
+    private fun scrubLockedAuthState() {
+        _state.update { current ->
+            if (current.gate.isUnlocked) current else current.copy(auth = lockedAuthState())
+        }
+    }
+
+    private fun clearedState(current: BackupUiState): BackupUiState = current.copy(
+        auth = lockedAuthState(),
+        destinations = emptyList(),
+        destinationsRefreshing = false,
+        destinationsError = null,
+        selectingDestinationId = null,
+        rules = emptyList(),
+        rulesLoading = false,
+        folders = emptyList(),
+        workItems = emptyList(),
+        queuePaused = false,
+        queueBusy = false,
+        confirmedBackups = emptyList(),
+        backupGalleryLoading = false,
+        backupGalleryLoadedOnce = false,
+        backupQuery = BackupGalleryQuery(),
+        backupSelectionMode = false,
+        selectedBackupIds = emptySet(),
+        backupDetailsId = null,
+        cacheStates = emptyMap(),
+        cacheUsage = CacheUsage(
+            totalBytes = 0L,
+            maxBytes = RemoteMediaCache.DEFAULT_MAX_CACHE_BYTES,
+            entryCount = 0,
+        ),
+        remoteViewer = null,
+        restorePlan = null,
+        restoreOutcomes = emptyMap(),
+        recovery = RecoveryUiState(),
+        manualBackup = null,
+        message = null,
+    )
+
+    private fun cancelProtectedWork() {
+        val jobs = synchronized(protectedJobs) { protectedJobs.toList() }
+        jobs.forEach { it.cancel() }
+        synchronized(protectedJobs) { protectedJobs.clear() }
+        viewerFetchJob = null
+        manualConfirmJob = null
+        restoreConfirmJob = null
+        restoreJob = null
+        authRefreshJob = null
+    }
+
+    private fun clearProtectedState() {
+        protectedGeneration++
+        lastGalleryUnlocked = false
+        cancelProtectedWork()
+        confirmedRecords = emptyList()
+        allRecords = emptyList()
+        localNames = emptyMap()
+        rawWork = emptyList()
+        _state.update { current -> clearedState(current).copy(gate = authController.state.value) }
     }
 
     private fun restoreProtectedState() {
-        _state.update { it.copy(cacheStates = remoteMediaCache.state.value) }
+        if (!isGalleryUnlocked()) return
+        refreshAuthStatus()
+        val generation = protectedGeneration
+        restoreJob?.cancel()
+        restoreJob = launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val destinationsVersionAtStart = destinationsVersion
+            val rulesVersionAtStart = rulesVersion
+            val foldersVersionAtStart = foldersVersion
+            val queueControlAtStart = queueControlVersion
+            val queueViewAtStart = queueViewVersion
+            val queueRawAtStart = queueRawVersion
+            val galleryVersionAtStart = galleryVersion
+            val allRecordsVersionAtStart = allRecordsVersion
+            val recoveryVersionAtStart = recoveryVersion
+            val cacheVersionAtStart = cacheVersion
+
+            val destinations = protectedQuery(emptyList<BackupDestination>()) { destinationRepository.getAll() }
+            val rules = protectedQuery(emptyList<BackupRule>()) { ruleRepository.getRules() }
+            val folders = protectedQuery(emptyList<LocalFolderSummary>()) { localMediaRepository.folderSummaries() }
+            val work = protectedQuery(emptyList<com.fcg.core.model.WorkItem>()) { queueRepository.getAll() }
+            val paused = try {
+                withContext(ioDispatcher) { queueRepository.isPaused() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            val localItems = protectedQuery(emptyList<LocalMediaItem>()) { localMediaRepository.getAll() }
+            val remoteAll = protectedQuery(emptyList<RemoteBackupRecord>()) { remoteBackupRepository.getAll() }
+            val scans = protectedQuery(emptyList<ArchiveScanRecord>()) { archiveScanRepository.getAll() }
+            val cacheStates = remoteMediaCache.state.value
+            val cacheUsage = remoteMediaCache.usage()
+            if (!canPublish(generation)) return@launchProtected
+
+            val names = localItems.associate { it.id to it.displayName }
+            val localIds = localItems.mapTo(HashSet()) { it.id }
+            val confirmed = remoteAll.filter { it.status == RemoteBackupStatus.CONFIRMED }
+            val galleryItems = confirmed.map { record ->
+                BackupGalleryQuerying.itemFor(
+                    record = record,
+                    localCopyInCatalogue = record.localMediaId?.let { it in localIds } == true,
+                )
+            }
+            val workItems = work.map { item ->
+                WorkUiMapping.toUi(
+                    item = item,
+                    localName = item.localMediaId?.let { names[it] },
+                    remoteName = item.remoteBackupId
+                        ?.let { id -> remoteAll.firstOrNull { it.id == id }?.originalDisplayName },
+                )
+            }.sortedByDescending { it.item.updatedAtMillis }
+
+            val destinationsUnchanged = destinationsVersionAtStart == destinationsVersion
+            if (destinationsUnchanged) {
+                destinationsVersion++
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current else current.copy(
+                        destinations = destinations,
+                        destinationsRefreshing = false,
+                        destinationsError = null,
+                        selectingDestinationId = null,
+                    )
+                }
+            }
+            val rulesUnchanged = rulesVersionAtStart == rulesVersion
+            if (rulesUnchanged) {
+                rulesVersion++
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current
+                    else current.copy(rules = rules, rulesLoading = false)
+                }
+            }
+            val foldersUnchanged = foldersVersionAtStart == foldersVersion
+            if (foldersUnchanged) {
+                foldersVersion++
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current
+                    else current.copy(folders = folders)
+                }
+            }
+            val controlUnchanged = queueControlAtStart == queueControlVersion
+            val viewUnchanged = queueViewAtStart == queueViewVersion && queueRawAtStart == queueRawVersion
+            if (controlUnchanged) queueControlVersion++
+            if (viewUnchanged) {
+                queueViewVersion++
+                rawWork = work
+                localNames = names
+            }
+            if (controlUnchanged || viewUnchanged) {
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current else current.copy(
+                        workItems = if (viewUnchanged) workItems else current.workItems,
+                        queuePaused = if (controlUnchanged) paused else current.queuePaused,
+                        queueBusy = if (controlUnchanged) false else current.queueBusy,
+                    )
+                }
+            }
+            if (galleryVersionAtStart == galleryVersion) {
+                galleryVersion++
+                confirmedRecords = confirmed
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current else current.copy(
+                        confirmedBackups = galleryItems,
+                        backupGalleryLoading = false,
+                        backupGalleryLoadedOnce = true,
+                    )
+                }
+            }
+            if (allRecordsVersionAtStart == allRecordsVersion) {
+                allRecordsVersion++
+                allRecords = remoteAll
+            }
+            if (recoveryVersionAtStart == recoveryVersion) {
+                recoveryVersion++
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current else current.copy(
+                        recovery = RecoveryUiState(
+                            scanRecords = scans.sortedByDescending { scan -> scan.startedAtMillis },
+                            unavailable = remoteAll.filter { record -> record.status == RemoteBackupStatus.REMOTE_UNAVAILABLE },
+                            deletedRemote = remoteAll.filter { record -> record.status == RemoteBackupStatus.DELETED_REMOTE },
+                            loading = false,
+                            busy = false,
+                            error = null,
+                        ),
+                    )
+                }
+            }
+            if (cacheVersionAtStart == cacheVersion) {
+                cacheVersion++
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current else current.copy(
+                        cacheStates = cacheStates,
+                        cacheUsage = cacheUsage,
+                    )
+                }
+            }
+        }
     }
 
-    private suspend fun publishGallery(localIds: Set<LocalMediaId>? = null) {
-        if (!isGalleryUnlocked()) return
-        val resolvedLocalIds = localIds ?: withContext(ioDispatcher) {
-            runCatching { localMediaRepository.getAll().mapTo(HashSet()) { it.id } }.getOrDefault(emptySet())
+    private suspend fun publishGallery(localIds: Set<LocalMediaId>? = null, generation: Long = protectedGeneration) {
+        if (!canPublish(generation)) return
+        val resolvedLocalIds = localIds ?: protectedQuery(emptySet<LocalMediaId>()) {
+            localMediaRepository.getAll().mapTo(HashSet()) { it.id }
         }
-        val items = confirmedRecords
+        if (!canPublish(generation)) return
+        val records = confirmedRecords
+        val items = records
             .filter { it.status == RemoteBackupStatus.CONFIRMED }
             .map { record ->
                 BackupGalleryQuerying.itemFor(
@@ -828,8 +1318,9 @@ class BackupViewModel(
                     localCopyInCatalogue = record.localMediaId?.let { it in resolvedLocalIds } == true,
                 )
             }
-        _state.update {
-            it.copy(
+        galleryVersion++
+        _state.update { current ->
+            if (!current.gate.isUnlocked || generation != protectedGeneration) current else current.copy(
                 confirmedBackups = items,
                 backupGalleryLoading = false,
                 backupGalleryLoadedOnce = true,
@@ -839,44 +1330,49 @@ class BackupViewModel(
 
     fun refreshBackupGallery() {
         if (!galleryGuard()) return
-        viewModelScope.launch {
-            _state.update { it.copy(backupGalleryLoading = true) }
-            val localIds = withContext(ioDispatcher) {
-                runCatching { localMediaRepository.getAll().mapTo(HashSet()) { it.id } }.getOrDefault(emptySet())
+        galleryVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            galleryVersion++
+            _state.update { if (it.gate.isUnlocked) it.copy(backupGalleryLoading = true) else it }
+            val localIds = protectedQuery(emptySet<LocalMediaId>()) {
+                localMediaRepository.getAll().mapTo(HashSet()) { it.id }
             }
-            publishGallery(localIds)
+            if (!canPublish(generation)) return@launchProtected
+            publishGallery(localIds, generation)
         }
     }
 
     fun setBackupSearch(text: String) {
         if (!isGalleryUnlocked()) return
         authController.markUserActivity()
-        _state.update { it.copy(backupQuery = it.backupQuery.copy(search = text.take(200))) }
+        _state.update { if (it.gate.isUnlocked) it.copy(backupQuery = it.backupQuery.copy(search = text.take(200))) else it }
     }
 
     fun setBackupCategory(filter: BackupCategoryFilter) {
         if (!isGalleryUnlocked()) return
         authController.markUserActivity()
-        _state.update { it.copy(backupQuery = it.backupQuery.copy(category = filter)) }
+        _state.update { if (it.gate.isUnlocked) it.copy(backupQuery = it.backupQuery.copy(category = filter)) else it }
     }
 
     fun setBackupDateFilter(filter: BackupDateFilter) {
         if (!isGalleryUnlocked()) return
         authController.markUserActivity()
-        _state.update { it.copy(backupQuery = it.backupQuery.copy(dateFilter = filter)) }
+        _state.update { if (it.gate.isUnlocked) it.copy(backupQuery = it.backupQuery.copy(dateFilter = filter)) else it }
     }
 
     fun setBackupSort(sort: BackupSort) {
         if (!isGalleryUnlocked()) return
         authController.markUserActivity()
-        _state.update { it.copy(backupQuery = it.backupQuery.copy(sort = sort)) }
+        _state.update { if (it.gate.isUnlocked) it.copy(backupQuery = it.backupQuery.copy(sort = sort)) else it }
     }
 
     fun clearBackupFilters() {
         if (!isGalleryUnlocked()) return
         authController.markUserActivity()
         _state.update {
-            it.copy(backupQuery = BackupGalleryQuery(sort = it.backupQuery.sort))
+            if (!it.gate.isUnlocked) it else it.copy(backupQuery = BackupGalleryQuery(sort = it.backupQuery.sort))
         }
     }
 
@@ -884,18 +1380,18 @@ class BackupViewModel(
         if (!galleryGuard()) return
         if (_state.value.confirmedBackups.none { it.record.id == id }) return
         authController.markUserActivity()
-        _state.update { it.copy(backupDetailsId = id) }
+        _state.update { if (it.gate.isUnlocked) it.copy(backupDetailsId = id) else it }
     }
 
     fun closeBackupDetails() {
-        _state.update { it.copy(backupDetailsId = null) }
+        _state.update { current -> if (!current.gate.isUnlocked) current else current.copy(backupDetailsId = null) }
     }
 
     fun setBackupSelectionMode(enabled: Boolean) {
         if (!galleryGuard()) return
         authController.markUserActivity()
         _state.update {
-            it.copy(
+            if (!it.gate.isUnlocked) it else it.copy(
                 backupSelectionMode = enabled,
                 selectedBackupIds = if (enabled) it.selectedBackupIds else emptySet(),
             )
@@ -907,6 +1403,7 @@ class BackupViewModel(
         if (_state.value.confirmedBackups.none { it.record.id == id }) return
         authController.markUserActivity()
         _state.update { current ->
+            if (!current.gate.isUnlocked) return@update current
             val next = if (id in current.selectedBackupIds) {
                 current.selectedBackupIds - id
             } else {
@@ -917,11 +1414,11 @@ class BackupViewModel(
     }
 
     fun clearBackupSelection() {
-        _state.update {
-            it.copy(
+        _state.update { current ->
+            if (!current.gate.isUnlocked) current else current.copy(
                 backupSelectionMode = false,
                 selectedBackupIds = emptySet(),
-                backupDetailsId = if (it.backupSelectionMode) null else it.backupDetailsId,
+                backupDetailsId = if (current.backupSelectionMode) null else current.backupDetailsId,
             )
         }
     }
@@ -936,7 +1433,7 @@ class BackupViewModel(
             ?: return
         authController.markUserActivity()
         _state.update {
-            it.copy(
+            if (!it.gate.isUnlocked) it else it.copy(
                 backupDetailsId = null,
                 remoteViewer = RemoteViewerState(backupId = id, record = record),
             )
@@ -944,6 +1441,7 @@ class BackupViewModel(
     }
 
     fun closeRemoteViewer() {
+        if (!isGalleryUnlocked()) return
         val viewerId = _state.value.remoteViewer?.backupId
         viewerFetchJob?.cancel()
         viewerFetchJob = null
@@ -953,7 +1451,10 @@ class BackupViewModel(
                 remoteMediaCache.cancel(viewerId)
             }
         }
-        _state.update { it.copy(remoteViewer = null, cacheUsage = remoteMediaCache.usage()) }
+        cacheVersion++
+        _state.update {
+            if (!it.gate.isUnlocked) it else it.copy(remoteViewer = null, cacheUsage = remoteMediaCache.usage())
+        }
     }
 
     fun requestRemoteViewerFetch() {
@@ -963,53 +1464,75 @@ class BackupViewModel(
         val record = confirmedRecords.firstOrNull {
             it.id == viewer.backupId && it.status == RemoteBackupStatus.CONFIRMED
         } ?: return
+        val generation = protectedGeneration
         authController.markUserActivity()
         _state.update {
-            it.copy(remoteViewer = viewer.copy(explicitFetchRequested = true))
+            if (!it.gate.isUnlocked) it else it.copy(remoteViewer = viewer.copy(explicitFetchRequested = true))
         }
         viewerFetchJob?.cancel()
-        viewerFetchJob = viewModelScope.launch {
+        viewerFetchJob = launchProtected {
             try {
+                if (!canPublish(generation)) return@launchProtected
                 when (val result = remoteMediaCache.fetch(record)) {
                     is CacheFetchResult.Ready -> Unit
-                    is CacheFetchResult.Failed ->
+                    is CacheFetchResult.Failed -> if (canPublish(generation)) {
                         showMessage("Remote item could not be downloaded: ${result.category.userMessage}")
+                    }
                     CacheFetchResult.Cancelled -> Unit
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                showMessage("Remote item could not be downloaded.")
+                if (canPublish(generation)) showMessage("Remote item could not be downloaded.")
             } finally {
-                _state.update { it.copy(cacheUsage = remoteMediaCache.usage()) }
+                if (isGalleryUnlocked() && generation == protectedGeneration) {
+                    val usage = remoteMediaCache.usage()
+                    cacheVersion++
+                    _state.update { if (it.gate.isUnlocked) it.copy(cacheUsage = usage) else it }
+                }
             }
         }
     }
 
     fun cancelRemoteViewerFetch() {
+        if (!isGalleryUnlocked()) return
         val viewer = _state.value.remoteViewer ?: return
         remoteMediaCache.cancel(viewer.backupId)
-        _state.update { it.copy(cacheUsage = remoteMediaCache.usage()) }
+        cacheVersion++
+        _state.update {
+            if (!it.gate.isUnlocked) it else it.copy(cacheUsage = remoteMediaCache.usage())
+        }
     }
 
     fun evictCachedBackup(id: RemoteBackupId) {
         if (!galleryGuard()) return
         remoteMediaCache.evict(id)
-        _state.update { it.copy(cacheUsage = remoteMediaCache.usage()) }
+        cacheVersion++
+        _state.update {
+            if (!it.gate.isUnlocked) it else it.copy(cacheUsage = remoteMediaCache.usage())
+        }
         showMessage("Removed this item from the app cache. Remote backups and restored files are unchanged.")
     }
 
     /** Clears only app-private cached downloads. Never deletes remote backups or MediaStore restores. */
     fun clearRemoteCache() {
+        if (!galleryGuard()) return
         val result = remoteMediaCache.clear()
-        _state.update { it.copy(cacheUsage = remoteMediaCache.usage()) }
+        cacheVersion++
+        _state.update {
+            if (!it.gate.isUnlocked) it else it.copy(cacheUsage = remoteMediaCache.usage())
+        }
         showMessage(
             "Cleared ${result.entriesRemoved} cached item(s). Remote backups, local media and restored files are unchanged.",
         )
     }
 
     fun refreshCacheUsage() {
-        _state.update { it.copy(cacheUsage = remoteMediaCache.usage()) }
+        if (!isGalleryUnlocked()) return
+        cacheVersion++
+        _state.update {
+            if (!it.gate.isUnlocked) it else it.copy(cacheUsage = remoteMediaCache.usage())
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1018,14 +1541,20 @@ class BackupViewModel(
 
     fun prepareRestorePlan(backupIds: List<RemoteBackupId>) {
         if (!galleryGuard()) return
-        val ids = backupIds.distinct().filter { id -> confirmedRecords.any { it.id == id && it.status == RemoteBackupStatus.CONFIRMED } }
+        val ids = backupIds.distinct().filter { id ->
+            confirmedRecords.any { it.id == id && it.status == RemoteBackupStatus.CONFIRMED }
+        }
         if (ids.isEmpty()) {
             showMessage("Only confirmed backups can be restored.")
             return
         }
-        viewModelScope.launch {
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
             val records = ids.mapNotNull { id -> confirmedRecords.firstOrNull { it.id == id } }
-            val storage = runCatching { localContentAccess.availableStorageBytes() }.getOrNull()
+            if (records.isEmpty()) return@launchProtected
+            val storage = protectedQuery<Long?>(null) { localContentAccess.availableStorageBytes() }
+            if (!canPublish(generation)) return@launchProtected
             val defaultOption = if (canUseTargetOption(records, RestoreTargetOption.GALLERY_LOCATION)) {
                 RestoreTargetOption.GALLERY_LOCATION
             } else {
@@ -1036,20 +1565,35 @@ class BackupViewModel(
                 records = records,
                 targetOption = defaultOption,
             )
-            val evaluated = evaluateRestorePlan(base, storage)
-            _state.update { it.copy(restorePlan = evaluated, restoreOutcomes = emptyMap()) }
+            val evaluated = evaluateRestorePlan(base, storage, generation)
+            if (!canPublish(generation)) return@launchProtected
+            _state.update { current ->
+                if (!current.gate.isUnlocked || generation != protectedGeneration) {
+                    current
+                } else {
+                    current.copy(restorePlan = evaluated, restoreOutcomes = emptyMap())
+                }
+            }
         }
     }
 
-    private suspend fun evaluateRestorePlan(plan: RestorePlanUi, storage: Long?): RestorePlanUi {
-        val destinations = runCatching { destinationRepository.getAll() }.getOrDefault(emptyList())
+    private suspend fun evaluateRestorePlan(
+        plan: RestorePlanUi,
+        storage: Long?,
+        generation: Long,
+    ): RestorePlanUi {
+        if (!canPublish(generation)) return plan
+        val destinations = protectedQuery(emptyList<BackupDestination>()) { destinationRepository.getAll() }
+        if (!canPublish(generation)) return plan
         val duplicateIds = LinkedHashSet<RemoteBackupId>()
         val preflight = LinkedHashMap<RemoteBackupId, PreflightOutcome>()
         for (record in plan.records) {
+            if (!canPublish(generation)) return plan
             val target = plan.targetLocationRef(record)
-            val alreadyRestored = runCatching {
+            val alreadyRestored = protectedQuery(false) {
                 restoreHistoryRepository.hasCompletedRestore(record.id, target)
-            }.getOrDefault(false)
+            }
+            if (!canPublish(generation)) return plan
             if (alreadyRestored) duplicateIds += record.id
             val destination = destinations.firstOrNull { it.id == record.destinationId }
             preflight[record.id] = if (destination == null) {
@@ -1076,21 +1620,39 @@ class BackupViewModel(
     }
 
     fun updateRestoreTargetOption(option: RestoreTargetOption) {
+        if (!galleryGuard()) return
         val plan = _state.value.restorePlan ?: return
         if (plan.enqueuing) return
         if (!canUseTargetOption(plan.records, option)) {
             showMessage("Files other than photos and videos restore only to Downloads. Choose Downloads for this plan.")
             return
         }
-        viewModelScope.launch {
-            val storage = runCatching { localContentAccess.availableStorageBytes() }.getOrNull()
-            val evaluated = evaluateRestorePlan(plan.copy(targetOption = option), storage)
-            _state.update { it.copy(restorePlan = evaluated) }
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val currentPlan = _state.value.restorePlan ?: return@launchProtected
+            if (currentPlan.enqueuing) return@launchProtected
+            if (!canUseTargetOption(currentPlan.records, option)) {
+                showMessage("Files other than photos and videos restore only to Downloads. Choose Downloads for this plan.")
+                return@launchProtected
+            }
+            val storage = protectedQuery<Long?>(null) { localContentAccess.availableStorageBytes() }
+            if (!canPublish(generation)) return@launchProtected
+            val evaluated = evaluateRestorePlan(currentPlan.copy(targetOption = option), storage, generation)
+            if (!canPublish(generation)) return@launchProtected
+            _state.update { current ->
+                if (!current.gate.isUnlocked || generation != protectedGeneration) return@update current
+                val activePlan = current.restorePlan ?: return@update current
+                if (activePlan.enqueuing || activePlan.backupIds != evaluated.backupIds) return@update current
+                current.copy(restorePlan = evaluated)
+            }
         }
     }
 
     fun updateRestoreNetworkPolicy(networkPolicy: NetworkPolicy, chargingOnly: Boolean) {
+        if (!galleryGuard()) return
         _state.update { current ->
+            if (!current.gate.isUnlocked) return@update current
             val plan = current.restorePlan ?: return@update current
             if (plan.enqueuing) return@update current
             current.copy(restorePlan = plan.copy(networkPolicy = networkPolicy, chargingOnly = chargingOnly))
@@ -1098,29 +1660,70 @@ class BackupViewModel(
     }
 
     fun setRestoreExplicitDuplicate(enabled: Boolean) {
+        if (!galleryGuard()) return
         val plan = _state.value.restorePlan ?: return
         if (plan.enqueuing) return
-        viewModelScope.launch {
-            val storage = runCatching { localContentAccess.availableStorageBytes() }.getOrNull()
-            val evaluated = evaluateRestorePlan(plan.copy(explicitDuplicateRequested = enabled), storage)
-            _state.update { it.copy(restorePlan = evaluated) }
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val currentPlan = _state.value.restorePlan ?: return@launchProtected
+            if (currentPlan.enqueuing) return@launchProtected
+            val storage = protectedQuery<Long?>(null) { localContentAccess.availableStorageBytes() }
+            if (!canPublish(generation)) return@launchProtected
+            val evaluated = evaluateRestorePlan(
+                currentPlan.copy(explicitDuplicateRequested = enabled),
+                storage,
+                generation,
+            )
+            if (!canPublish(generation)) return@launchProtected
+            _state.update { current ->
+                if (!current.gate.isUnlocked || generation != protectedGeneration) return@update current
+                val activePlan = current.restorePlan ?: return@update current
+                if (activePlan.enqueuing || activePlan.backupIds != evaluated.backupIds) return@update current
+                current.copy(restorePlan = evaluated)
+            }
         }
     }
 
     fun confirmRestorePlan() {
-        val plan = _state.value.restorePlan ?: return
-        if (plan.enqueuing) return
+        if (!galleryGuard()) return
+        val initialPlan = _state.value.restorePlan ?: return
+        if (initialPlan.enqueuing || restoreConfirmJob?.isActive == true) return
         if (_state.value.restoreOutcomes.values.any { it.startsWith("Queued") }) return
-        viewModelScope.launch {
+        restoreConfirmJob?.cancel()
+        val generation = protectedGeneration
+        restoreConfirmJob = launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val currentPlan = _state.value.restorePlan ?: return@launchProtected
+            if (currentPlan.enqueuing) return@launchProtected
+            if (_state.value.restoreOutcomes.values.any { it.startsWith("Queued") }) return@launchProtected
             _state.update { current ->
-                val currentPlan = current.restorePlan ?: return@update current
-                current.copy(restorePlan = currentPlan.copy(enqueuing = true))
+                if (!current.gate.isUnlocked || generation != protectedGeneration) return@update current
+                val plan = current.restorePlan ?: return@update current
+                if (plan.enqueuing) return@update current
+                current.copy(restorePlan = plan.copy(enqueuing = true))
             }
+            val plan = _state.value.restorePlan ?: return@launchProtected
+            if (!plan.enqueuing) return@launchProtected
             val outcomes = LinkedHashMap(_state.value.restoreOutcomes)
             var queued = 0
             for (record in plan.records) {
-                val target = plan.targetLocationRef(record)
-                val outcome = plan.preflightByBackup[record.id]
+                if (!canPublish(generation)) return@launchProtected
+                val activePlan = _state.value.restorePlan ?: return@launchProtected
+                // Re-read the current plan before each irreversible step: a stale captured plan
+                // must not queue work if the active plan was dismissed/changed or the gate locked.
+                if (!activePlan.enqueuing ||
+                    activePlan.backupIds != plan.backupIds ||
+                    activePlan.targetOption != plan.targetOption ||
+                    activePlan.networkPolicy != plan.networkPolicy ||
+                    activePlan.chargingOnly != plan.chargingOnly ||
+                    activePlan.explicitDuplicateRequested != plan.explicitDuplicateRequested
+                ) {
+                    return@launchProtected
+                }
+                val planForRecord = activePlan
+                val target = planForRecord.targetLocationRef(record)
+                val outcome = planForRecord.preflightByBackup[record.id]
                 if (outcome !is PreflightOutcome.Ready) {
                     val reason = when (outcome) {
                         is PreflightOutcome.Blocked -> outcome.detail
@@ -1128,16 +1731,21 @@ class BackupViewModel(
                         else -> "Preflight did not pass"
                     }
                     outcomes[record.id] = "Not queued: ${Redactor.redact(reason)}"
+                    _state.update { current ->
+                        if (!current.gate.isUnlocked || generation != protectedGeneration) current
+                        else current.copy(restoreOutcomes = outcomes.toMap())
+                    }
                     continue
                 }
-                val explicit = plan.explicitDuplicateRequested
+                val explicit = planForRecord.explicitDuplicateRequested
                 val nonce = if (explicit) UUID.randomUUID().toString() else null
+                if (!canPublish(generation)) return@launchProtected
                 val result = try {
                     backupCoordinator.queueRestore(
                         remoteBackupId = record.id,
                         targetLocationRef = target,
-                        networkPolicy = plan.networkPolicy,
-                        chargingOnly = plan.chargingOnly,
+                        networkPolicy = planForRecord.networkPolicy,
+                        chargingOnly = planForRecord.chargingOnly,
                         explicitDuplicateRequested = explicit,
                         explicitDuplicateNonce = nonce,
                     )
@@ -1146,6 +1754,7 @@ class BackupViewModel(
                 } catch (_: Exception) {
                     RestoreEnqueueResult.Rejected(ErrorCategory.UNKNOWN_REDACTED, "The restore could not be queued")
                 }
+                if (!canPublish(generation)) return@launchProtected
                 outcomes[record.id] = when (result) {
                     is RestoreEnqueueResult.Enqueued -> {
                         queued++
@@ -1156,13 +1765,18 @@ class BackupViewModel(
                         "Not queued: $base (${Redactor.redact(result.detail)})"
                     }
                 }
-                _state.update { it.copy(restoreOutcomes = outcomes.toMap()) }
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current
+                    else current.copy(restoreOutcomes = outcomes.toMap())
+                }
             }
+            if (!canPublish(generation)) return@launchProtected
             if (queued > 0) schedulerKick()
             _state.update { current ->
-                val currentPlan = current.restorePlan ?: return@update current
+                if (!current.gate.isUnlocked || generation != protectedGeneration) return@update current
+                val activePlan = current.restorePlan ?: return@update current
                 current.copy(
-                    restorePlan = currentPlan.copy(enqueuing = false),
+                    restorePlan = activePlan.copy(enqueuing = false),
                     restoreOutcomes = outcomes,
                 )
             }
@@ -1177,9 +1791,14 @@ class BackupViewModel(
     }
 
     fun dismissRestorePlan() {
+        if (!galleryGuard()) return
         val plan = _state.value.restorePlan ?: return
         if (plan.enqueuing) return
-        _state.update { it.copy(restorePlan = null, restoreOutcomes = emptyMap()) }
+        _state.update { current ->
+            if (!current.gate.isUnlocked) current
+            else if (current.restorePlan?.enqueuing == true) current
+            else current.copy(restorePlan = null, restoreOutcomes = emptyMap())
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1187,26 +1806,28 @@ class BackupViewModel(
     // ---------------------------------------------------------------------------------------------
 
     fun loadRecovery() {
-        if (!isGalleryUnlocked()) return
-        viewModelScope.launch {
+        if (!galleryGuard()) return
+        recoveryVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            recoveryVersion++
             _state.update { current ->
-                current.copy(recovery = current.recovery.copy(loading = true, error = null))
+                if (!current.gate.isUnlocked) current
+                else current.copy(recovery = current.recovery.copy(loading = true, error = null))
             }
-            val scans = withContext(ioDispatcher) {
-                runCatching { archiveScanRepository.getAll() }.getOrDefault(emptyList())
-            }
-            val all = withContext(ioDispatcher) {
-                runCatching { remoteBackupRepository.getAll() }.getOrDefault(emptyList())
-            }
+            val scans = protectedQuery(emptyList<ArchiveScanRecord>()) { archiveScanRepository.getAll() }
+            val all = protectedQuery(emptyList<RemoteBackupRecord>()) { remoteBackupRepository.getAll() }
+            if (!canPublish(generation)) return@launchProtected
+            allRecordsVersion++
             allRecords = all
-            val unavailable = all.filter { it.status == RemoteBackupStatus.REMOTE_UNAVAILABLE }
-            val deleted = all.filter { it.status == RemoteBackupStatus.DELETED_REMOTE }
-            _state.update {
-                it.copy(
+            recoveryVersion++
+            _state.update { current ->
+                if (!current.gate.isUnlocked || generation != protectedGeneration) current else current.copy(
                     recovery = RecoveryUiState(
                         scanRecords = scans.sortedByDescending { scan -> scan.startedAtMillis },
-                        unavailable = unavailable,
-                        deletedRemote = deleted,
+                        unavailable = all.filter { record -> record.status == RemoteBackupStatus.REMOTE_UNAVAILABLE },
+                        deletedRemote = all.filter { record -> record.status == RemoteBackupStatus.DELETED_REMOTE },
                         loading = false,
                         busy = false,
                         error = null,
@@ -1225,23 +1846,48 @@ class BackupViewModel(
         if (!galleryGuard()) return
         val destination = activeOrFirstDestination()
         if (destination == null) {
-            _state.update { it.copy(recovery = it.recovery.copy(error = "Refresh and select a destination before scanning.")) }
+            recoveryVersion++
+            _state.update { current ->
+                if (!current.gate.isUnlocked) current
+                else current.copy(recovery = current.recovery.copy(error = "Refresh and select a destination before scanning."))
+            }
             return
         }
-        viewModelScope.launch {
-            _state.update { it.copy(recovery = it.recovery.copy(busy = true, error = null)) }
+        recoveryVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            recoveryVersion++
+            _state.update { current ->
+                if (!current.gate.isUnlocked) current
+                else current.copy(recovery = current.recovery.copy(busy = true, error = null))
+            }
             val outcome = try {
-                withContext(ioDispatcher) { archiveReconstructionService.scanDestination(destination.id) }
+                protectedQuery<com.fcg.core.data.ArchiveReconstructionService.ScanOutcome?>(null) {
+                    archiveReconstructionService.scanDestination(destination.id)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                _state.update { it.copy(recovery = it.recovery.copy(busy = false, error = "Archive scan could not run.")) }
-                return@launch
+                null
+            }
+            if (!canPublish(generation)) return@launchProtected
+            if (outcome == null) {
+                recoveryVersion++
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current
+                    else current.copy(recovery = current.recovery.copy(busy = false, error = "Archive scan could not run."))
+                }
+                return@launchProtected
             }
             val error = outcome.error?.let { errorText(it) }
-            reloadRecoveryData(busy = false, error = error ?: if (outcome.scan.state == ArchiveScanState.FAILED) {
+            val failure = error ?: if (outcome.scan.state == ArchiveScanState.FAILED) {
                 outcome.scan.lastErrorCategory?.userMessage ?: "Archive scan failed."
-            } else null)
+            } else {
+                null
+            }
+            reloadRecoveryData(busy = false, error = failure, generation = generation)
+            if (!canPublish(generation)) return@launchProtected
             val message = when {
                 outcome.scan.state == ArchiveScanState.COMPLETED ->
                     "Archive scan completed: ${outcome.scan.pagesScanned} page(s), ${outcome.scan.itemsSeen} item(s) seen, ${outcome.scan.itemsReconstructed} reconstructed."
@@ -1253,22 +1899,36 @@ class BackupViewModel(
 
     fun resumeArchiveScan(scanId: com.fcg.core.model.ArchiveScanId) {
         if (!galleryGuard()) return
-        viewModelScope.launch {
-            _state.update { it.copy(recovery = it.recovery.copy(busy = true, error = null)) }
+        recoveryVersion++
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            recoveryVersion++
+            _state.update { current ->
+                if (!current.gate.isUnlocked) current
+                else current.copy(recovery = current.recovery.copy(busy = true, error = null))
+            }
             val outcome = try {
-                withContext(ioDispatcher) { archiveReconstructionService.resumeScan(scanId) }
+                protectedQuery<com.fcg.core.data.ArchiveReconstructionService.ScanOutcome?>(null) {
+                    archiveReconstructionService.resumeScan(scanId)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                _state.update { it.copy(recovery = it.recovery.copy(busy = false, error = "Archive scan could not resume.")) }
-                return@launch
+                null
             }
+            if (!canPublish(generation)) return@launchProtected
             if (outcome == null) {
-                _state.update { it.copy(recovery = it.recovery.copy(busy = false, error = "Saved scan was not found.")) }
-                return@launch
+                recoveryVersion++
+                _state.update { current ->
+                    if (!current.gate.isUnlocked || generation != protectedGeneration) current
+                    else current.copy(recovery = current.recovery.copy(busy = false, error = "Saved scan was not found."))
+                }
+                return@launchProtected
             }
             val error = outcome.error?.let { errorText(it) }
-            reloadRecoveryData(busy = false, error = error)
+            reloadRecoveryData(busy = false, error = error, generation = generation)
+            if (!canPublish(generation)) return@launchProtected
             showMessage(
                 if (outcome.scan.state == ArchiveScanState.COMPLETED) {
                     "Archive scan resumed and completed: ${outcome.scan.itemsReconstructed} reconstructed."
@@ -1279,28 +1939,29 @@ class BackupViewModel(
         }
     }
 
-    private suspend fun reloadRecoveryData(busy: Boolean, error: String?) {
-        val scans = withContext(ioDispatcher) {
-            runCatching { archiveScanRepository.getAll() }.getOrDefault(emptyList())
-        }
-        val all = withContext(ioDispatcher) {
-            runCatching { remoteBackupRepository.getAll() }.getOrDefault(emptyList())
-        }
+    private suspend fun reloadRecoveryData(busy: Boolean, error: String?, generation: Long) {
+        if (!canPublish(generation)) return
+        val scans = protectedQuery(emptyList<ArchiveScanRecord>()) { archiveScanRepository.getAll() }
+        if (!canPublish(generation)) return
+        val all = protectedQuery(emptyList<RemoteBackupRecord>()) { remoteBackupRepository.getAll() }
+        if (!canPublish(generation)) return
+        allRecordsVersion++
         allRecords = all
-        if (isGalleryUnlocked()) {
-            publishGallery()
-            _state.update {
-                it.copy(
-                    recovery = RecoveryUiState(
-                        scanRecords = scans.sortedByDescending { scan -> scan.startedAtMillis },
-                        unavailable = all.filter { record -> record.status == RemoteBackupStatus.REMOTE_UNAVAILABLE },
-                        deletedRemote = all.filter { record -> record.status == RemoteBackupStatus.DELETED_REMOTE },
-                        loading = false,
-                        busy = busy,
-                        error = error,
-                    ),
-                )
-            }
+        publishGallery(generation = generation)
+        if (!canPublish(generation)) return
+        recoveryVersion++
+        _state.update { current ->
+            if (!current.gate.isUnlocked || generation != protectedGeneration) return@update current
+            current.copy(
+                recovery = RecoveryUiState(
+                    scanRecords = scans.sortedByDescending { scan -> scan.startedAtMillis },
+                    unavailable = all.filter { record -> record.status == RemoteBackupStatus.REMOTE_UNAVAILABLE },
+                    deletedRemote = all.filter { record -> record.status == RemoteBackupStatus.DELETED_REMOTE },
+                    loading = false,
+                    busy = busy,
+                    error = error,
+                ),
+            )
         }
     }
 
@@ -1313,14 +1974,23 @@ class BackupViewModel(
             showMessage("The remote backup was not found.")
             return
         }
-        viewModelScope.launch {
-            val result = backupCoordinator.queueVerifyRemote(
-                remoteBackupId = backupId,
-                destinationId = record.destinationId,
-                networkPolicy = NetworkPolicy.WIFI_ONLY,
-                chargingOnly = false,
-                requestNonce = UUID.randomUUID().toString(),
-            )
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val result = try {
+                backupCoordinator.queueVerifyRemote(
+                    remoteBackupId = backupId,
+                    destinationId = record.destinationId,
+                    networkPolicy = NetworkPolicy.WIFI_ONLY,
+                    chargingOnly = false,
+                    requestNonce = UUID.randomUUID().toString(),
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (!canPublish(generation)) return@launchProtected
             when (result) {
                 is VerifyRemoteEnqueueResult.Enqueued -> {
                     schedulerKick()
@@ -1328,6 +1998,7 @@ class BackupViewModel(
                 }
                 is VerifyRemoteEnqueueResult.Rejected ->
                     showMessage("Verification not queued: ${result.category?.userMessage ?: "rejected"}")
+                null -> showMessage("Verification not queued: rejected")
             }
         }
     }
@@ -1339,13 +2010,22 @@ class BackupViewModel(
             showMessage("No destination is stored for availability checks.")
             return
         }
-        viewModelScope.launch {
-            val result = backupCoordinator.queueReconcile(
-                destinationId = destination.id,
-                networkPolicy = NetworkPolicy.WIFI_ONLY,
-                chargingOnly = false,
-                requestNonce = UUID.randomUUID().toString(),
-            )
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val result = try {
+                backupCoordinator.queueReconcile(
+                    destinationId = destination.id,
+                    networkPolicy = NetworkPolicy.WIFI_ONLY,
+                    chargingOnly = false,
+                    requestNonce = UUID.randomUUID().toString(),
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (!canPublish(generation)) return@launchProtected
             when (result) {
                 is ReconcileEnqueueResult.Enqueued -> {
                     schedulerKick()
@@ -1353,6 +2033,7 @@ class BackupViewModel(
                 }
                 is ReconcileEnqueueResult.Rejected ->
                     showMessage("Availability check not queued: ${result.category?.userMessage ?: "rejected"}")
+                null -> showMessage("Availability check not queued: rejected")
             }
         }
     }
@@ -1370,17 +2051,30 @@ class BackupViewModel(
             showMessage("This remote copy was already deleted.")
             return
         }
-        viewModelScope.launch {
-            val destination = destinationRepository.getById(record.destinationId)
+        val generation = protectedGeneration
+        launchProtected {
+            if (!canPublish(generation)) return@launchProtected
+            val destination = protectedQuery<BackupDestination?>(null) {
+                destinationRepository.getById(record.destinationId)
+            }
+            if (!canPublish(generation)) return@launchProtected
             if (destination == null || !destination.capabilities.canDelete) {
                 showMessage("Remote deletion is not supported for this destination. Nothing was deleted.")
-                return@launch
+                return@launchProtected
             }
-            val result = backupCoordinator.queueDeleteRemote(
-                remoteBackupId = backupId,
-                networkPolicy = NetworkPolicy.WIFI_ONLY,
-                chargingOnly = false,
-            )
+            if (!canPublish(generation)) return@launchProtected
+            val result = try {
+                backupCoordinator.queueDeleteRemote(
+                    remoteBackupId = backupId,
+                    networkPolicy = NetworkPolicy.WIFI_ONLY,
+                    chargingOnly = false,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (!canPublish(generation)) return@launchProtected
             when (result) {
                 is DeleteRemoteEnqueueResult.Enqueued -> {
                     schedulerKick()
@@ -1388,6 +2082,7 @@ class BackupViewModel(
                 }
                 is DeleteRemoteEnqueueResult.Rejected ->
                     showMessage("Remote deletion not queued: ${result.category?.userMessage ?: "rejected"}")
+                null -> showMessage("Remote deletion not queued: rejected")
             }
         }
     }
@@ -1411,6 +2106,7 @@ class BackupViewModel(
                     localContentAccess = container.localContentAccess,
                     authController = container.backupAuthController,
                     schedulerKick = { container.backupWorkScheduler.requestImmediatePump() },
+                    clearThumbnailCaches = { container.clearThumbnailCaches() },
                 )
             }
         }

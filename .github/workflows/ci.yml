@@ -1,5 +1,11 @@
 name: FCG CI
 
+# Supply-chain policy: third-party actions are pinned to full commit SHAs verified against
+# the official upstream release tags. To update an action, resolve the annotated tag's commit
+# with `git ls-remote <repo> 'refs/tags/<tag>^{}'` (or for lightweight tags `refs/tags/<tag>`),
+# review the upstream release/source, then update the SHA and version comment together and
+# require a successful CI run. Do not replace a pinned SHA with a mutable tag.
+
 on:
   push:
   pull_request:
@@ -19,18 +25,18 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba825825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v6.3.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v4.0.4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         env:
           ANDROID_SDK_ROOT: ${{ runner.temp }}/android-sdk
         with:
@@ -52,7 +58,7 @@ jobs:
           echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT}"
 
       - name: Set up Gradle with open-source caching
-        uses: gradle/actions/setup-gradle@v6.5.0
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           cache-provider: basic
           cache-disabled: false
@@ -83,7 +89,7 @@ jobs:
           ls -l app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload debug APK artifact
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fcg-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk

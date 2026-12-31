@@ -32,6 +32,20 @@ fun BackupQueueScreen(
     callbacks: BackupCallbacks,
     modifier: Modifier = Modifier,
 ) {
+    if (!state.gate.isUnlocked) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = FcgDimens.sm),
+        ) {
+            LockedBackupGatePanel(
+                gate = state.gate,
+                onUnlock = callbacks.onUnlockGallery,
+            )
+        }
+        return
+    }
     val colors = FcgTheme.colors
     Column(
         modifier = modifier

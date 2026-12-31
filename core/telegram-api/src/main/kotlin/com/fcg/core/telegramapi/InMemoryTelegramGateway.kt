@@ -40,6 +40,10 @@ class InMemoryTelegramGateway(
     private var verifiedPhoneToken: String? = null
 
     var loseNextUploadResponse: Boolean = false
+    var failNextLogout: GatewayError? = null
+    var logoutCouldNotBeConfirmed: Boolean = false
+    var logoutCallCount: Int = 0
+        private set
     var tamperNextUploadReceiptSha: Boolean = false
     var corruptNextDownloadBytes: Boolean = false
     var injectZeroLengthReadOnNextDownload: Boolean = false
@@ -172,9 +176,26 @@ class InMemoryTelegramGateway(
     }
 
     override suspend fun logout(): GatewayResult<AuthStatus> {
+        logoutCallCount++
+        // Local session teardown always happens, even when remote logout is reported as failed.
         authState = AuthFlowState.DISCONNECTED
         verifiedPhoneToken = null
-        return GatewayResult.Success(AuthStatus(authState))
+        failNextLogout?.let { error ->
+            failNextLogout = null
+            return GatewayResult.Failure(error)
+        }
+        val unconfirmed = logoutCouldNotBeConfirmed
+        logoutCouldNotBeConfirmed = false
+        return GatewayResult.Success(
+            AuthStatus(
+                state = authState,
+                safeDetail = if (unconfirmed) {
+                    "Local Telegram session cleared; remote logout could not be confirmed"
+                } else {
+                    null
+                },
+            ),
+        )
     }
 
     override suspend fun listDestinations(): GatewayResult<List<BackupDestination>> {

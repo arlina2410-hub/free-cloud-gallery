@@ -407,4 +407,223 @@ class RemoteMediaCacheTest {
         assertThat(cache.usage().entryCount).isEqualTo(1)
         assertThat(f.gateway.downloadCallCount).isEqualTo(1)
     }
+
+    @Test
+    fun cacheHitRejectsSameSizeTamperingEvictsAndRedownloadsCleanBytes() = runTest {
+        val f = Fixture()
+        val bytes = "original photo bytes".toByteArray()
+        val record = f.seedRemote("tamper.jpg", bytes)
+        val first = f.cache.fetch(record) as CacheFetchResult.Ready
+        assertThat(first.fromCache).isFalse()
+        assertThat(first.sha256).isEqualTo(sha256(bytes))
+
+        val cachedBin = f.cacheEntryFiles().single { it.name.endsWith(".bin") }
+        val tampered = bytes.copyOf().also { it[0] = (it[0].toInt() xor 0x01).toByte() }
+        assertThat(tampered.size).isEqualTo(bytes.size)
+        cachedBin.writeBytes(tampered)
+
+        f.clock.now += 1_000
+        val second = f.cache.fetch(record)
+        assertThat(second).isInstanceOf(CacheFetchResult.Ready::class.java)
+        val refreshed = second as CacheFetchResult.Ready
+        assertThat(refreshed.fromCache).isFalse()
+        assertThat(refreshed.file.readBytes()).isEqualTo(bytes)
+        assertThat(refreshed.sha256).isEqualTo(sha256(bytes))
+        assertThat(f.gateway.downloadCallCount).isEqualTo(2)
+        assertThat(f.cache.usage().entryCount).isEqualTo(1)
+        assertThat(f.cacheEntryFiles().none { it.name.endsWith(".part") }).isTrue()
+        val cachedState = f.cache.currentState(record.id) as CacheEntryState.Cached
+        assertThat(cachedState.sha256).isEqualTo(sha256(bytes))
+    }
+
+    @Test
+    fun cacheHitTamperingFailsClosedWithoutServingBytesWhenRedownloadFails() = runTest {
+        val f = Fixture()
+        val bytes = "another original".toByteArray()
+        val record = f.seedRemote("tamper-fail.jpg", bytes)
+        f.cache.fetch(record)
+        val cachedBin = f.cacheEntryFiles().single { it.name.endsWith(".bin") }
+        val tampered = bytes.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0x01).toByte() }
+        cachedBin.writeBytes(tampered)
+        f.gateway.failNextDownload(GatewayError(ErrorCategory.NETWORK_UNAVAILABLE, safeDetail = "Offline"))
+
+        val result = f.cache.fetch(record)
+        assertThat(result).isInstanceOf(CacheFetchResult.Failed::class.java)
+        assertThat((result as CacheFetchResult.Failed).category).isEqualTo(ErrorCategory.NETWORK_UNAVAILABLE)
+        assertThat(f.cache.usage().entryCount).isEqualTo(0)
+        assertThat(f.cacheEntryFiles()).isEmpty()
+        assertThat(f.cache.currentState(record.id)).isInstanceOf(CacheEntryState.Failed::class.java)
+    }
+
+    @Test
+    fun cacheHitRejectsTruncatedAndMissingFilesAndRedownloads() = runTest {
+        val f = Fixture()
+        val bytes = "exact cache bytes".toByteArray()
+        val record = f.seedRemote("truncated.jpg", bytes)
+        f.cache.fetch(record)
+        val cachedBin = f.cacheEntryFiles().single { it.name.endsWith(".bin") }
+        cachedBin.writeBytes(bytes.copyOf(bytes.size - 1))
+
+        val truncated = f.cache.fetch(record) as CacheFetchResult.Ready
+        assertThat(truncated.fromCache).isFalse()
+        assertThat(truncated.file.readBytes()).isEqualTo(bytes)
+        assertThat(f.gateway.downloadCallCount).isEqualTo(2)
+
+        cachedBin.delete()
+        val missing = f.cache.fetch(record) as CacheFetchResult.Ready
+        assertThat(missing.fromCache).isFalse()
+        assertThat(missing.file.readBytes()).isEqualTo(bytes)
+        assertThat(f.gateway.downloadCallCount).isEqualTo(3)
+    }
+
+    @Test
+    fun cacheHitRejectsMismatchedConfirmedRecordHashAndIdentity() = runTest {
+        val f = Fixture()
+        val bytes = "record consistency".toByteArray()
+        val record = f.seedRemote("record-hash.jpg", bytes)
+        f.cache.fetch(record)
+
+        val wrongRecordHash = f.cache.fetch(
+            record.copy(originalSha256 = "0".repeat(64)),
+        )
+        assertThat(wrongRecordHash).isInstanceOf(CacheFetchResult.Failed::class.java)
+        assertThat((wrongRecordHash as CacheFetchResult.Failed).category)
+            .isEqualTo(ErrorCategory.INTEGRITY_MISMATCH)
+        assertThat(f.cache.usage().entryCount).isEqualTo(0)
+        assertThat(f.cacheEntryFiles()).isEmpty()
+
+        val redownloaded = f.cache.fetch(record)
+        assertThat(redownloaded).isInstanceOf(CacheFetchResult.Ready::class.java)
+        assertThat((redownloaded as CacheFetchResult.Ready).fromCache).isFalse()
+        assertThat(redownloaded.file.readBytes()).isEqualTo(bytes)
+
+        val wrongIdentity = record.copy(
+            remoteReference = record.remoteReference.copy(remoteFileReference = "different-file-ref"),
+        )
+        val identityResult = f.cache.fetch(wrongIdentity)
+        assertThat(identityResult).isInstanceOf(CacheFetchResult.Ready::class.java)
+        assertThat((identityResult as CacheFetchResult.Ready).fromCache).isFalse()
+        assertThat(identityResult.file.readBytes()).isEqualTo(bytes)
+    }
+
+    @Test
+    fun cacheHitRejectsEntryWithoutAnyRecordedHashAndRedownloads() = runTest {
+        val f = Fixture()
+        val bytes = "unverifiable cache".toByteArray()
+        val record = f.seedRemote("no-hash.jpg", bytes).copy(originalSha256 = null)
+        f.cache.fetch(record)
+        val meta = f.cacheEntryFiles().single { it.name.endsWith(".meta") }
+        meta.writeText(
+            meta.readLines()
+                .filterNot { it.startsWith("sha256=") }
+                .joinToString(separator = "\n", postfix = "\n"),
+        )
+
+        val restarted = RemoteMediaCache(f.gateway, f.directory, f.clock)
+        val cachedState = restarted.currentState(record.id) as CacheEntryState.Cached
+        assertThat(cachedState.sha256).isNull()
+        val result = restarted.fetch(record)
+        assertThat(result).isInstanceOf(CacheFetchResult.Ready::class.java)
+        val ready = result as CacheFetchResult.Ready
+        assertThat(ready.fromCache).isFalse()
+        assertThat(ready.sha256).isEqualTo(sha256(bytes))
+        assertThat(f.gateway.downloadCallCount).isEqualTo(2)
+    }
+
+    @Test
+    fun corruptCacheMetadataOnRestartDeletesUnverifiableFilesAndAllowsCleanDownload() = runTest {
+        val f = Fixture()
+        val bytes = "corrupt metadata".toByteArray()
+        val record = f.seedRemote("corrupt-meta.jpg", bytes)
+        f.cache.fetch(record)
+        val meta = f.cacheEntryFiles().single { it.name.endsWith(".meta") }
+        meta.writeText("version=1\nbackupId=not-base64!!!\n")
+
+        val restarted = RemoteMediaCache(f.gateway, f.directory, f.clock)
+        assertThat(restarted.usage().entryCount).isEqualTo(0)
+        assertThat(restarted.currentState(record.id)).isEqualTo(CacheEntryState.NotCached)
+        assertThat(f.cacheEntryFiles()).isEmpty()
+
+        val downloaded = restarted.fetch(record)
+        assertThat(downloaded).isInstanceOf(CacheFetchResult.Ready::class.java)
+        assertThat((downloaded as CacheFetchResult.Ready).fromCache).isFalse()
+        assertThat(downloaded.file.readBytes()).isEqualTo(bytes)
+    }
+
+    @Test
+    fun clearScrubsFailedCachedAndInFlightStatesAndLateCancellationCannotRepublish() = runTest {
+        val f = Fixture()
+        val failedBytes = "failed download".toByteArray()
+        val cachedBytes = "cached download".toByteArray()
+        val inFlightBytes = "in-flight download".toByteArray()
+        val failedRecord = f.seedRemote("clear-failed.jpg", failedBytes)
+        val cachedRecord = f.seedRemote("clear-cached.jpg", cachedBytes)
+        val inFlightRecord = f.seedRemote("clear-inflight.jpg", inFlightBytes)
+
+        val started = CompletableDeferred<Unit>()
+        val never = CompletableDeferred<Unit>()
+        val gateway = object : TelegramGateway by f.gateway {
+            override suspend fun downloadOriginal(
+                reference: RemoteReference,
+                sink: OutputStream,
+                onProgress: (bytesTransferred: Long) -> Unit,
+            ): GatewayResult<DownloadReceipt> {
+                if (reference.remoteMessageId != inFlightRecord.remoteReference.remoteMessageId) {
+                    return f.gateway.downloadOriginal(reference, sink, onProgress)
+                }
+                sink.write(inFlightBytes, 0, 3)
+                sink.flush()
+                onProgress(3)
+                started.complete(Unit)
+                never.await()
+                return GatewayResult.Success(DownloadReceipt(inFlightBytes.size.toLong(), sha256(inFlightBytes)))
+            }
+        }
+        val cache = RemoteMediaCache(gateway, f.directory, f.clock)
+
+        f.gateway.failNextDownload(GatewayError(ErrorCategory.NETWORK_UNAVAILABLE, safeDetail = "Offline"))
+        val failed = cache.fetch(failedRecord)
+        assertThat(failed).isInstanceOf(CacheFetchResult.Failed::class.java)
+        assertThat(cache.currentState(failedRecord.id)).isInstanceOf(CacheEntryState.Failed::class.java)
+
+        val cached = cache.fetch(cachedRecord)
+        assertThat(cached).isInstanceOf(CacheFetchResult.Ready::class.java)
+        assertThat(cache.currentState(cachedRecord.id)).isInstanceOf(CacheEntryState.Cached::class.java)
+
+        var thrown: Throwable? = null
+        val inFlight = launch {
+            try {
+                cache.fetch(inFlightRecord)
+            } catch (error: Throwable) {
+                thrown = error
+            }
+        }
+        started.await()
+        runCurrent()
+        assertThat(cache.currentState(inFlightRecord.id))
+            .isEqualTo(CacheEntryState.Downloading(3L, inFlightBytes.size.toLong()))
+
+        val cleared = cache.clear()
+        // Cached entry removed, failed and downloading/cancelled states scrubbed to NotCached.
+        // bytesFreed includes both the 15-byte cached entry and the 3-byte in-flight .part file.
+        assertThat(cleared.entriesRemoved).isEqualTo(1)
+        assertThat(cleared.bytesFreed).isEqualTo(cachedBytes.size.toLong() + 3L)
+        assertThat(cache.usage().entryCount).isEqualTo(0)
+        assertThat(cache.currentState(failedRecord.id)).isEqualTo(CacheEntryState.NotCached)
+        assertThat(cache.currentState(cachedRecord.id)).isEqualTo(CacheEntryState.NotCached)
+        assertThat(cache.currentState(inFlightRecord.id)).isEqualTo(CacheEntryState.NotCached)
+        assertThat(cache.state.value.values.all { it == CacheEntryState.NotCached }).isTrue()
+
+        inFlight.join()
+        assertThat(thrown).isInstanceOf(kotlinx.coroutines.CancellationException::class.java)
+        // The cancelled download's late Cancelled update must not resurrect stale state after clear.
+        assertThat(cache.currentState(failedRecord.id)).isEqualTo(CacheEntryState.NotCached)
+        assertThat(cache.currentState(cachedRecord.id)).isEqualTo(CacheEntryState.NotCached)
+        assertThat(cache.currentState(inFlightRecord.id)).isEqualTo(CacheEntryState.NotCached)
+        assertThat(cache.state.value.values.all { it == CacheEntryState.NotCached }).isTrue()
+        assertThat(cache.usage().entryCount).isEqualTo(0)
+        assertThat(f.cacheEntryFiles()).isEmpty()
+        // Remote originals remain untouched by cache clearing.
+        assertThat(f.gateway.storedItemCount()).isEqualTo(3)
+    }
 }

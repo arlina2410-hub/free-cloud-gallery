@@ -3,12 +3,14 @@ package com.fcg.core.data
 import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.RemoteBackupId
 import com.fcg.core.model.RemoteBackupRecord
+import com.fcg.core.model.Sha256
 import com.fcg.core.model.StableIds
 import com.fcg.core.model.TimeProvider
 import com.fcg.core.security.Redactor
 import com.fcg.core.telegramapi.GatewayResult
 import com.fcg.core.telegramapi.TelegramGateway
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.job
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -108,6 +111,13 @@ class RemoteMediaCache(
     private val activeIds = ConcurrentHashMap.newKeySet<RemoteBackupId>()
     private val entries = LinkedHashMap<RemoteBackupId, StoredEntry>()
 
+    /**
+     * Incremented by [clear] under [lock]. In-flight downloads capture the epoch they started in so
+     * a cancelled or late result can never republish Cached/Failed/Cancelled/Downloading state or
+     * commit files after a clear. Guarded by [lock].
+     */
+    private var cacheEpoch: Long = 0L
+
     init {
         loadExistingEntries()
     }
@@ -131,60 +141,48 @@ class RemoteMediaCache(
      */
     suspend fun fetch(record: RemoteBackupRecord): CacheFetchResult {
         val backupId = record.id
-        synchronized(lock) {
-            val existing = entries[backupId]
-            if (existing != null) {
-                val file = File(directory, existing.fileName)
-                if (file.isFile && file.length() == existing.sizeBytes) {
-                    val now = timeProvider.nowMillis()
-                    val refreshed = existing.copy(lastAccessedAtMillis = now)
-                    entries[backupId] = refreshed
-                    writeMeta(refreshed)
-                    states.value = states.value + (backupId to refreshed.toCachedState(directory))
-                    return CacheFetchResult.Ready(
-                        backupId = backupId,
-                        file = file,
-                        sizeBytes = refreshed.sizeBytes,
-                        sha256 = refreshed.sha256,
-                        fromCache = true,
-                    )
+        val identity = cacheIdentity(record)
+        val fetchEpoch = synchronized(lock) { cacheEpoch }
+        serveVerifiedCacheHit(record, identity, fetchEpoch)?.let { return it }
+        val job = currentCoroutineContext()[kotlinx.coroutines.Job]
+        val total = record.originalSizeBytes
+        val registration: Boolean? = synchronized(lock) {
+            when {
+                fetchEpoch != cacheEpoch -> false
+                !activeIds.add(backupId) -> null
+                else -> {
+                    if (job != null) activeJobs[backupId] = job
+                    states.value = states.value + (backupId to CacheEntryState.Downloading(0L, total))
+                    true
                 }
-                // Stale metadata/file pair: remove and download again.
-                deleteEntryFiles(existing)
-                entries.remove(backupId)
-                states.value = states.value + (backupId to CacheEntryState.NotCached)
             }
         }
-        if (!activeIds.add(backupId)) {
-            return CacheFetchResult.Failed(
+        when (registration) {
+            null -> return CacheFetchResult.Failed(
                 ErrorCategory.TRANSIENT_SERVICE,
                 "A cache download for this item is already in progress",
             )
+            false -> return CacheFetchResult.Cancelled
+            true -> Unit
         }
-        val job = currentCoroutineContext()[kotlinx.coroutines.Job]
-        if (job != null) activeJobs[backupId] = job
-        val total = record.originalSizeBytes
-        states.value = states.value + (backupId to CacheEntryState.Downloading(0L, total))
         var tempFile: File? = null
         try {
             if (!ensureDirectory()) {
-                return fail(backupId, ErrorCategory.STORAGE_LOW, "App cache directory is unavailable")
+                return fail(
+                    backupId,
+                    ErrorCategory.STORAGE_LOW,
+                    "App cache directory is unavailable",
+                    fetchEpoch,
+                )
             }
             if (record.originalSizeBytes > maxCacheBytes) {
                 return fail(
                     backupId,
                     ErrorCategory.STORAGE_LOW,
                     "This file is larger than the configured remote cache limit",
+                    fetchEpoch,
                 )
             }
-            val identity = StableIds.sha256Hex(
-                listOf(
-                    record.destinationId.value,
-                    record.remoteReference.remotePeerId,
-                    record.remoteReference.remoteMessageId,
-                    record.remoteReference.remoteFileReference.orEmpty(),
-                ).joinToString("\u0000"),
-            )
             val partFile = File(directory, "$TEMP_PREFIX$identity.part")
             tempFile = partFile
             if (partFile.exists()) partFile.delete()
@@ -218,8 +216,10 @@ class RemoteMediaCache(
                         sink = out,
                         onProgress = { bytes ->
                             val clamped = bytes.coerceAtLeast(0L).coerceAtMost(record.originalSizeBytes)
-                            states.value = states.value + (
-                                backupId to CacheEntryState.Downloading(clamped.coerceAtMost(written), total)
+                            publishState(
+                                backupId,
+                                CacheEntryState.Downloading(clamped.coerceAtMost(written), total),
+                                expectedEpoch = fetchEpoch,
                             )
                         },
                     )
@@ -227,7 +227,12 @@ class RemoteMediaCache(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                return fail(backupId, ErrorCategory.TRANSIENT_SERVICE, "Remote download could not be written")
+                return fail(
+                    backupId,
+                    ErrorCategory.TRANSIENT_SERVICE,
+                    "Remote download could not be written",
+                    fetchEpoch,
+                )
             }
             currentCoroutineContext().ensureActive()
             if (downloadResult is GatewayResult.Failure) {
@@ -235,6 +240,7 @@ class RemoteMediaCache(
                     backupId,
                     downloadResult.error.category,
                     Redactor.redact(downloadResult.error.safeDetail ?: downloadResult.error.category.userMessage),
+                    fetchEpoch,
                 )
             }
             val receipt = (downloadResult as GatewayResult.Success).value
@@ -246,6 +252,7 @@ class RemoteMediaCache(
                     backupId,
                     ErrorCategory.INTEGRITY_MISMATCH,
                     "Downloaded size did not match the confirmed original size",
+                    fetchEpoch,
                 )
             }
             if (receipt.sha256 != null && !receipt.sha256.equals(sha, ignoreCase = true)) {
@@ -253,6 +260,7 @@ class RemoteMediaCache(
                     backupId,
                     ErrorCategory.INTEGRITY_MISMATCH,
                     "Downloaded checksum did not match the gateway checksum",
+                    fetchEpoch,
                 )
             }
             if (record.originalSha256 != null && !record.originalSha256.equals(sha, ignoreCase = true)) {
@@ -260,6 +268,7 @@ class RemoteMediaCache(
                     backupId,
                     ErrorCategory.INTEGRITY_MISMATCH,
                     "Downloaded checksum did not match the confirmed original checksum",
+                    fetchEpoch,
                 )
             }
             currentCoroutineContext().ensureActive()
@@ -269,10 +278,16 @@ class RemoteMediaCache(
                 tempFile = partFile,
                 sha256 = sha,
                 sizeBytes = record.originalSizeBytes,
+                expectedEpoch = fetchEpoch,
             )
             tempFile = null
             if (committed == null) {
-                return fail(backupId, ErrorCategory.STORAGE_LOW, "The remote cache could not make room for this file")
+                return fail(
+                    backupId,
+                    ErrorCategory.STORAGE_LOW,
+                    "The remote cache could not make room for this file",
+                    fetchEpoch,
+                )
             }
             return CacheFetchResult.Ready(
                 backupId = backupId,
@@ -282,10 +297,15 @@ class RemoteMediaCache(
                 fromCache = false,
             )
         } catch (cancelled: CancellationException) {
-            states.value = states.value + (backupId to CacheEntryState.Cancelled)
+            publishState(backupId, CacheEntryState.Cancelled, expectedEpoch = fetchEpoch)
             throw cancelled
         } catch (_: Exception) {
-            return fail(backupId, ErrorCategory.UNKNOWN_REDACTED, "The remote item could not be cached")
+            return fail(
+                backupId,
+                ErrorCategory.UNKNOWN_REDACTED,
+                "The remote item could not be cached",
+                fetchEpoch,
+            )
         } finally {
             activeIds.remove(backupId)
             activeJobs.remove(backupId)
@@ -314,6 +334,7 @@ class RemoteMediaCache(
     fun clear(): CacheClearResult {
         activeJobs.keys.toList().forEach { cancel(it) }
         return synchronized(lock) {
+            cacheEpoch++
             val keys = entries.keys.toList()
             var freed = 0L
             var removed = 0
@@ -331,17 +352,173 @@ class RemoteMediaCache(
                     }
                 }
             }
-            states.value = states.value.mapValues { (_, state) ->
-                if (state is CacheEntryState.Downloading) CacheEntryState.NotCached else state
-            } + keys.associateWith { CacheEntryState.NotCached }
+            // Scrub every transient per-item entry state (cached, downloading, failed, cancelled or
+            // stale keys) back to NotCached. Only cache state is touched; remote catalogue records
+            // and restored/local media are separate and never modified here.
+            states.value = states.value.mapValues { CacheEntryState.NotCached } +
+                keys.associateWith { CacheEntryState.NotCached }
             CacheClearResult(entriesRemoved = removed, bytesFreed = freed)
         }
     }
 
-    private fun fail(backupId: RemoteBackupId, category: ErrorCategory, detail: String?): CacheFetchResult.Failed {
+    private fun cacheIdentity(record: RemoteBackupRecord): String = StableIds.sha256Hex(
+        listOf(
+            record.destinationId.value,
+            record.remoteReference.remotePeerId,
+            record.remoteReference.remoteMessageId,
+            record.remoteReference.remoteFileReference.orEmpty(),
+        ).joinToString("\u0000"),
+    )
+
+    /**
+     * A cache hit is served only after streaming the cached bytes through SHA-256 and matching
+     * them against both the cache metadata and the confirmed record hash/size/identity. Missing,
+     * truncated, tampered or unverifiable entries are evicted and return null so the caller performs
+     * a clean verified download. Hashing runs on IO and never while holding [lock].
+     */
+    private suspend fun serveVerifiedCacheHit(
+        record: RemoteBackupRecord,
+        identity: String,
+        fetchEpoch: Long,
+    ): CacheFetchResult.Ready? = withContext(Dispatchers.IO) {
+        val backupId = record.id
+        while (true) {
+            var existing: StoredEntry? = null
+            var epochChanged = false
+            synchronized(lock) {
+                epochChanged = fetchEpoch != cacheEpoch
+                existing = entries[backupId]
+            }
+            if (epochChanged) return@withContext null
+            val snapshot = existing ?: return@withContext null
+            val file = File(directory, snapshot.fileName)
+            val computed = computeCachedFileSha256(file, snapshot.sizeBytes)
+            val storedSha = snapshot.sha256
+            val recordSha = record.originalSha256
+            val matchesStored = storedSha != null &&
+                computed != null &&
+                storedSha.equals(computed, ignoreCase = true)
+            val matchesRecord = recordSha != null &&
+                computed != null &&
+                recordSha.equals(computed, ignoreCase = true)
+            val valid = computed != null &&
+                snapshot.identity == identity &&
+                snapshot.sizeBytes == record.originalSizeBytes &&
+                (storedSha != null || recordSha != null) &&
+                (storedSha == null || matchesStored) &&
+                (recordSha == null || matchesRecord)
+            var retry = false
+            var proceedToDownload = false
+            var aborted = false
+            var ready: CacheFetchResult.Ready? = null
+            synchronized(lock) {
+                if (fetchEpoch != cacheEpoch) {
+                    aborted = true
+                } else {
+                    val current = entries[backupId]
+                    when {
+                        current != snapshot -> retry = true
+                        !valid -> {
+                            entries.remove(backupId)
+                            deleteEntryFiles(snapshot)
+                            states.value = states.value + (backupId to CacheEntryState.NotCached)
+                            proceedToDownload = true
+                        }
+                        else -> {
+                            val now = timeProvider.nowMillis()
+                            val refreshed = snapshot.copy(lastAccessedAtMillis = now, sha256 = computed)
+                            entries[backupId] = refreshed
+                            writeMeta(refreshed)
+                            states.value = states.value + (backupId to refreshed.toCachedState(directory))
+                            ready = CacheFetchResult.Ready(
+                                backupId = backupId,
+                                file = file,
+                                sizeBytes = refreshed.sizeBytes,
+                                sha256 = computed,
+                                fromCache = true,
+                            )
+                        }
+                    }
+                }
+            }
+            when {
+                aborted -> return@withContext null
+                retry -> continue
+                proceedToDownload -> return@withContext null
+                else -> return@withContext ready
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        null
+    }
+
+    private suspend fun computeCachedFileSha256(file: File, expectedSize: Long): String? = try {
+        if (!file.isFile || file.length() != expectedSize) {
+            null
+        } else {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            var tooLarge = false
+            file.inputStream().use { input ->
+                val buffer = ByteArray(Sha256.DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    total += read
+                    if (total > expectedSize) {
+                        tooLarge = true
+                        break
+                    }
+                    digest.update(buffer, 0, read)
+                }
+            }
+            if (tooLarge || total != expectedSize) {
+                null
+            } else {
+                digest.digest().joinToString(separator = "") { byte ->
+                    String.format(Locale.ROOT, "%02x", byte.toInt() and 0xff)
+                }
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun publishState(
+        backupId: RemoteBackupId,
+        state: CacheEntryState,
+        expectedEpoch: Long? = null,
+    ) {
+        synchronized(lock) {
+            if (expectedEpoch != null && expectedEpoch != cacheEpoch) return
+            states.value = states.value + (backupId to state)
+        }
+    }
+
+    private fun fail(
+        backupId: RemoteBackupId,
+        category: ErrorCategory,
+        detail: String?,
+        expectedEpoch: Long,
+    ): CacheFetchResult {
         val safe = detail?.let(Redactor::redact)
-        states.value = states.value + (backupId to CacheEntryState.Failed(category, safe))
-        return CacheFetchResult.Failed(category, safe)
+        val published = synchronized(lock) {
+            if (expectedEpoch != cacheEpoch) {
+                false
+            } else {
+                states.value = states.value + (backupId to CacheEntryState.Failed(category, safe))
+                true
+            }
+        }
+        return if (published) {
+            CacheFetchResult.Failed(category, safe)
+        } else {
+            CacheFetchResult.Cancelled
+        }
     }
 
     private fun commitDownload(
@@ -350,7 +527,13 @@ class RemoteMediaCache(
         tempFile: File,
         sha256: String,
         sizeBytes: Long,
+        expectedEpoch: Long,
     ): StoredEntry? = synchronized(lock) {
+        // A clear that happened while this download was in flight owns the cache now: never commit
+        // bytes or publish state after the clear boundary.
+        if (expectedEpoch != cacheEpoch) {
+            throw CancellationException("The remote cache was cleared")
+        }
         if (tempFile.length() != sizeBytes) {
             tempFile.delete()
             return null

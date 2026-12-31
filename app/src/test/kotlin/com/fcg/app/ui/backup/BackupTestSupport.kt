@@ -202,16 +202,17 @@ class BackupViewModelFixture(
         timeProvider = clock,
     )
     var schedulerKicks = 0
+    var thumbnailCacheClears = 0
     private val owner = object : ViewModelStoreOwner {
         override val viewModelStore: ViewModelStore = ViewModelStore()
     }
 
     @Suppress("UNCHECKED_CAST")
-    fun createViewModel(): BackupViewModel = ViewModelProvider(
+    fun createViewModel(gatewayOverride: TelegramGateway = gateway): BackupViewModel = ViewModelProvider(
         owner,
         object : ViewModelProvider.Factory {
             override fun <T : ViewModel> create(modelClass: Class<T>): T = BackupViewModel(
-                gateway = gateway,
+                gateway = gatewayOverride,
                 destinationRepository = destinationRepository,
                 ruleRepository = backupRuleRepository,
                 remoteBackupRepository = remoteBackupRepository,
@@ -226,6 +227,7 @@ class BackupViewModelFixture(
                 localContentAccess = content,
                 authController = authController,
                 schedulerKick = { schedulerKicks++ },
+                clearThumbnailCaches = { thumbnailCacheClears++ },
             ) as T
         },
     )[BackupViewModel::class.java]

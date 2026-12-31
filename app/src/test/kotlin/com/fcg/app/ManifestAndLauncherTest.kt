@@ -32,6 +32,10 @@ class ManifestAndLauncherTest {
             0,
         )
         assertThat(launchers.map { it.activityInfo.name }).containsExactly(MainActivity::class.java.name)
+        assertThat(context.applicationInfo.icon).isNotEqualTo(0)
+        assertThat(launchers.single().loadIcon(context.packageManager)).isNotNull()
+        assertThat(launchers.single().loadLabel(context.packageManager).toString())
+            .isEqualTo("Free Cloud Gallery")
 
         // No deep links or other implicit entry points are registered.
         val view = context.packageManager.queryIntentActivities(

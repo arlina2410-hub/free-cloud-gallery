@@ -158,6 +158,7 @@ class ArchiveReconstructionService(
                 var reconstructed = current.itemsReconstructed
                 for (remoteItem in page.items) {
                     seen++
+                    if (!remoteItem.remoteAvailable) continue
                     if (remoteItem.reference.destinationId != start.destinationId) continue
                     val marker = ArchiveMarkerCodec.decode(remoteItem.marker) ?: continue
                     val record = ArchiveReconstructionPolicy.recordFromMarker(

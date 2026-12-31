@@ -101,7 +101,13 @@ data class ArchiveRemoteItem(
     val sizeBytes: Long? = null,
     val uploadedAtMillis: Long? = null,
     val remoteAvailable: Boolean = true,
-)
+) {
+    init {
+        require(!remoteAvailable || !reference.remoteFileReference.isNullOrBlank()) {
+            "remoteAvailable requires a non-blank remoteFileReference"
+        }
+    }
+}
 
 data class ArchivePage(
     val items: List<ArchiveRemoteItem>,

@@ -139,14 +139,23 @@ class SettingsScreenTest {
         rule.onNodeWithText("Separate copies, separate actions").assertExists()
         rule.onNodeWithText("How backup status is shown").assertExists()
         rule.onNodeWithText("Backup Gallery protection and cache").assertExists()
+        rule.onNodeWithText("What the app lock does and does not protect").assertExists()
         rule.onNodeWithText("Archive recovery").assertExists()
         rule.onNodeWithText("Not included in this build").assertExists()
         val combined = allText(rule).joinToString("\n").lowercase()
         assertThat(combined).doesNotContain("unlimited")
-        assertThat(combined).doesNotContain("end-to-end")
-        assertThat(combined).doesNotContain("encrypted")
         assertThat(combined).doesNotContain("military-grade")
         assertThat(combined).doesNotContain("this build does not include telegram sign-in")
+        // NFR-021 disclosure must truthfully negate E2EE/invisibility claims rather than merely omit
+        // the terms or imply that the local app lock encrypts/hides Telegram-side content.
+        assertThat(combined).contains(
+            "does not make telegram saved messages or private-channel content end-to-end encrypted",
+        )
+        assertThat(combined).contains("does not make backups invisible to telegram")
+        assertThat(combined).contains("does not add end-to-end encryption to telegram-backed content")
+        assertThat(combined).doesNotContain("end-to-end encrypted backups")
+        assertThat(combined).doesNotContain("backups are encrypted")
+        assertThat(combined).doesNotContain("users cannot see your backups")
         assertThat(combined).contains("no ads, analytics or telemetry")
         assertThat(combined).contains("any telegram backup is unaffected")
         assertThat(combined).contains("never compresses, transcodes or splits")

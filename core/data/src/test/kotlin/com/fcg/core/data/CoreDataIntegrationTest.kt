@@ -5,6 +5,7 @@ import com.fcg.core.database.FcgDatabase
 import com.fcg.core.database.RestoreRecordEntity
 import com.fcg.core.database.toEntity
 import com.fcg.core.database.toModel
+import com.fcg.core.model.ArchiveMarker
 import com.fcg.core.model.ArchiveMarkerCodec
 import com.fcg.core.model.BackupRule
 import com.fcg.core.model.BackupRuleId
@@ -19,6 +20,7 @@ import com.fcg.core.model.NetworkPolicy
 import com.fcg.core.model.NetworkState
 import com.fcg.core.model.RemoteBackupId
 import com.fcg.core.model.RemoteBackupStatus
+import com.fcg.core.model.RemoteReference
 import com.fcg.core.model.RestoreWriteRequest
 import com.fcg.core.model.RestoreWriteResult
 import com.fcg.core.model.SourceFingerprint
@@ -30,6 +32,7 @@ import com.fcg.core.model.WorkProvenance
 import com.fcg.core.model.WorkQueueSupport
 import com.fcg.core.model.WorkState
 import com.fcg.core.telegramapi.ArchivePage
+import com.fcg.core.telegramapi.ArchiveRemoteItem
 import com.fcg.core.telegramapi.AuthFlowState
 import com.fcg.core.telegramapi.GatewayError
 import com.fcg.core.telegramapi.GatewayResult
@@ -1524,6 +1527,68 @@ class CoreDataIntegrationTest {
         assertThat(f.remoteRepo.getById(backup.id)!!.localMediaId).isNull()
         assertThat(f.content.stagingCreated).isEqualTo(1)
         assertThat(f.content.stagingDeleted).isEqualTo(1)
+    }
+
+    @Test
+    fun archiveScanReconstructsOnlyAvailableItemsWithFetchableReferences() = runTest {
+        val f = Fixture()
+        val dest = f.setupDestination()
+        val markers = listOf("rb_unavailable", "rb_valid").associateWith { id ->
+            ArchiveMarkerCodec.encode(
+                ArchiveMarker(
+                    backupId = RemoteBackupId(id),
+                    originalDisplayName = "$id.jpg",
+                    originalSizeBytes = 5,
+                    originalSha256 = "a".repeat(64),
+                    originalMimeType = "image/jpeg",
+                ),
+            )
+        }
+        val unavailable = ArchiveRemoteItem(
+            reference = RemoteReference(
+                destinationId = dest.id,
+                remotePeerId = dest.remotePeerId,
+                remoteMessageId = "770",
+                remoteFileReference = null,
+                remoteFileSizeBytes = 5,
+            ),
+            marker = markers.getValue("rb_unavailable"),
+            originalDisplayName = "unavailable.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 5,
+            remoteAvailable = false,
+        )
+        val valid = ArchiveRemoteItem(
+            reference = RemoteReference(
+                destinationId = dest.id,
+                remotePeerId = dest.remotePeerId,
+                remoteMessageId = "771",
+                remoteFileReference = "file-771",
+                remoteFileSizeBytes = 5,
+            ),
+            marker = markers.getValue("rb_valid"),
+            originalDisplayName = "valid.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 5,
+            remoteAvailable = true,
+        )
+        val hooked = HookedTelegramGateway(f.gateway)
+        hooked.enumerateAction = { _, pageToken ->
+            if (pageToken == null) {
+                GatewayResult.Success(ArchivePage(items = listOf(unavailable, valid), nextPageToken = null))
+            } else {
+                null
+            }
+        }
+        val service = ArchiveReconstructionService(f.db, hooked, f.clock)
+        val outcome = service.scanDestination(dest.id)
+
+        assertThat(outcome.error).isNull()
+        assertThat(outcome.scan.itemsSeen).isEqualTo(2)
+        assertThat(outcome.scan.itemsReconstructed).isEqualTo(1)
+        val confirmed = f.remoteRepo.getConfirmed().single()
+        assertThat(confirmed.id).isEqualTo(RemoteBackupId("rb_valid"))
+        assertThat(confirmed.remoteReference.remoteFileReference).isEqualTo("file-771")
     }
 
     @Test

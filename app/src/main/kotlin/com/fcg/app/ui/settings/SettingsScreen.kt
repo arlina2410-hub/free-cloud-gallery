@@ -553,6 +553,10 @@ private fun HelpTransparencyContent() {
             body = "Backup Gallery and Recovery start locked and require device screen lock authentication (strong biometric or device credential). They relock when FCG is backgrounded or idle, and remote content is never composed while locked. Remote originals are viewed only after an explicit on-demand download into a bounded app-private cache that verifies size and SHA-256 when available; clearing or evicting the cache never deletes remote backups or restored files.",
         )
         HelpSection(
+            title = "What the app lock does and does not protect",
+            body = "FCG's local app lock protects entry to the Backup Gallery on this device only. It does not make Telegram Saved Messages or private-channel content end-to-end encrypted, and it does not make backups invisible to Telegram or anyone who can access your Telegram account. Telegram storage is governed by Telegram's own service and privacy terms; FCG does not add end-to-end encryption to Telegram-backed content.",
+        )
+        HelpSection(
             title = "Archive recovery",
             body = "Archive reconstruction can scan a destination's Telegram history to rebuild remote references after a fresh install or lost local database. It reconstructs references from real remote history only, records persisted scan progress that can be resumed, and cannot undo a confirmed remote deletion. Existing confirmed backup timestamps may not be refreshed by a scan.",
         )

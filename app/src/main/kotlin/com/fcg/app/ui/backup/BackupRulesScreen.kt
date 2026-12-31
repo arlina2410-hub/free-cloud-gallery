@@ -52,6 +52,20 @@ fun BackupRulesScreen(
     callbacks: BackupCallbacks,
     modifier: Modifier = Modifier,
 ) {
+    if (!state.gate.isUnlocked) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = FcgDimens.sm),
+        ) {
+            LockedBackupGatePanel(
+                gate = state.gate,
+                onUnlock = callbacks.onUnlockGallery,
+            )
+        }
+        return
+    }
     val colors = FcgTheme.colors
     var editorOpen by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<BackupRule?>(null) }

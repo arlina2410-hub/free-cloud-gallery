@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import coil3.SingletonImageLoader
 import com.fcg.core.data.ArchiveReconstructionService
 import com.fcg.core.data.ArchiveScanRepository
 import com.fcg.core.data.AutoBackupIngestionService
@@ -174,6 +175,16 @@ class AppContainer(
     )
 
     val uiPreferences = UiPreferences(appContext)
+
+    /**
+     * Clears only FCG's bounded Coil thumbnail/image caches (memory and disk). Used on logout as
+     * part of the fail-closed protected-state lifecycle; never touches local media or remote data.
+     */
+    fun clearThumbnailCaches() {
+        val loader = SingletonImageLoader.get(appContext)
+        loader.memoryCache?.clear()
+        loader.diskCache?.clear()
+    }
 
     val localDeleteService = AndroidLocalDeleteService(appContext)
 

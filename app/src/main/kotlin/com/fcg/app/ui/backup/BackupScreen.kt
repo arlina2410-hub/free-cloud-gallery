@@ -80,6 +80,7 @@ fun BackupScreen(
                 BackupSection.CONNECTION -> BackupConnectionScreen(
                     auth = state.auth,
                     callbacks = callbacks,
+                    gate = state.gate,
                 )
                 BackupSection.RECOVERY -> BackupRecoveryScreen(
                     state = state,

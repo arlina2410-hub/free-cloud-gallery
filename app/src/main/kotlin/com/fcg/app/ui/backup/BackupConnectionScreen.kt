@@ -32,6 +32,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.text.KeyboardOptions
+import com.fcg.app.platform.BackupAuthUiState
 import com.fcg.app.ui.designsystem.FcgDimens
 import com.fcg.app.ui.designsystem.FcgIcons
 import com.fcg.app.ui.designsystem.FcgTheme
@@ -42,10 +43,26 @@ fun BackupConnectionScreen(
     auth: AuthUiState,
     callbacks: BackupCallbacks,
     modifier: Modifier = Modifier,
+    gate: BackupAuthUiState = BackupAuthUiState(),
 ) {
+    if (!gate.isUnlocked) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = FcgDimens.sm),
+        ) {
+            LockedBackupGatePanel(
+                gate = gate,
+                onUnlock = callbacks.onUnlockGallery,
+            )
+        }
+        return
+    }
     val colors = FcgTheme.colors
     // Sensitive inputs are intentionally transient Compose state: never ViewModel state, never
-    // rememberSaveable, never logged. Leaving the screen clears them.
+    // rememberSaveable, never logged. Leaving the screen or locking the Backup Gallery clears
+    // them because the unlocked branch no longer composes these remember slots.
     var phone by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }

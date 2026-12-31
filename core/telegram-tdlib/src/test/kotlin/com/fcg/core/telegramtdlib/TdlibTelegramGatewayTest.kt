@@ -45,6 +45,14 @@ class TdlibTelegramGatewayTest {
         return (this as GatewayResult.Failure).error
     }
 
+    private fun textMessage(id: Long, text: String): TdApi.Message = TdApi.Message().apply {
+        this.id = id
+        chatId = TdlibTestData.SELF_CHAT_ID
+        date = 1_700_000_000
+        sendingState = TdApi.MessageSendingStatePending(0)
+        content = TdApi.MessageText(TdApi.FormattedText(text, emptyArray()), null, null)
+    }
+
     @Test
     fun `lists only Saved Messages and private channels`() = runBlocking {
         val destinations = harness.gateway.listDestinations().success()
@@ -381,6 +389,135 @@ class TdlibTelegramGatewayTest {
     }
 
     @Test
+    fun `download rejects a changed remote file identifier before fetching bytes`() = runBlocking {
+        val bytes = "hello".toByteArray()
+        val filesDirectory = harness.storage.filesDirectory.apply { mkdirs() }
+        val local = File(filesDirectory, "changed.bin").apply { writeBytes(bytes) }
+        val message = TdlibTestData.documentMessage(
+            402,
+            TdlibTestData.SELF_CHAT_ID,
+            TdlibTestData.marker(),
+            fileId = 55,
+            localPath = local.absolutePath,
+        )
+        backend.messages[402] = message
+        backend.files[55] = (message.content as TdApi.MessageDocument).document.document
+
+        val reference = RemoteReference(
+            destinationId = TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID),
+            remotePeerId = TdlibTestData.SELF_CHAT_ID.toString(),
+            remoteMessageId = "402",
+            remoteFileReference = "56",
+            remoteFileSizeBytes = bytes.size.toLong(),
+        )
+        val sink = ByteArrayOutputStream()
+        val failure = harness.gateway.downloadOriginal(reference, sink).failure()
+        assertEquals(ErrorCategory.INTEGRITY_MISMATCH, failure.category)
+        assertTrue(sink.size() == 0)
+        assertTrue(harness.client.sent<TdApi.DownloadFile>().isEmpty())
+    }
+
+    @Test
+    fun `download rejects missing or blank stored file references`() = runBlocking {
+        val bytes = "hello".toByteArray()
+        val filesDirectory = harness.storage.filesDirectory.apply { mkdirs() }
+        val local = File(filesDirectory, "missing-ref.bin").apply { writeBytes(bytes) }
+        val message = TdlibTestData.documentMessage(
+            403,
+            TdlibTestData.SELF_CHAT_ID,
+            TdlibTestData.marker(),
+            localPath = local.absolutePath,
+        )
+        backend.messages[403] = message
+        backend.files[55] = (message.content as TdApi.MessageDocument).document.document
+
+        for (storedReference in listOf(null, "", "   ")) {
+            val reference = RemoteReference(
+                destinationId = TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID),
+                remotePeerId = TdlibTestData.SELF_CHAT_ID.toString(),
+                remoteMessageId = "403",
+                remoteFileReference = storedReference,
+                remoteFileSizeBytes = bytes.size.toLong(),
+            )
+            val failure = harness.gateway.downloadOriginal(reference, ByteArrayOutputStream()).failure()
+            assertEquals(ErrorCategory.INTEGRITY_MISMATCH, failure.category)
+        }
+        assertTrue(harness.client.sent<TdApi.DownloadFile>().isEmpty())
+    }
+
+    @Test
+    fun `download rejects a non-positive remote file identifier`() = runBlocking {
+        val bytes = "hello".toByteArray()
+        val filesDirectory = harness.storage.filesDirectory.apply { mkdirs() }
+        val local = File(filesDirectory, "zero-id.bin").apply { writeBytes(bytes) }
+        val message = TdlibTestData.documentMessage(
+            404,
+            TdlibTestData.SELF_CHAT_ID,
+            TdlibTestData.marker(),
+            fileId = 0,
+            localPath = local.absolutePath,
+        )
+        backend.messages[404] = message
+
+        val reference = RemoteReference(
+            destinationId = TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID),
+            remotePeerId = TdlibTestData.SELF_CHAT_ID.toString(),
+            remoteMessageId = "404",
+            remoteFileReference = "0",
+            remoteFileSizeBytes = bytes.size.toLong(),
+        )
+        val failure = harness.gateway.downloadOriginal(reference, ByteArrayOutputStream()).failure()
+        assertEquals(ErrorCategory.INTEGRITY_MISMATCH, failure.category)
+        assertTrue(harness.client.sent<TdApi.DownloadFile>().isEmpty())
+    }
+
+    @Test
+    fun `download rejects stored or reported size mismatches including zero metadata`() = runBlocking {
+        val bytes = "hello".toByteArray()
+        val filesDirectory = harness.storage.filesDirectory.apply { mkdirs() }
+        val local = File(filesDirectory, "size-mismatch.bin").apply { writeBytes(bytes) }
+        val message = TdlibTestData.documentMessage(
+            405,
+            TdlibTestData.SELF_CHAT_ID,
+            TdlibTestData.marker(),
+            sizeBytes = bytes.size.toLong(),
+            localPath = local.absolutePath,
+        )
+        backend.messages[405] = message
+        backend.files[55] = (message.content as TdApi.MessageDocument).document.document
+
+        val base = RemoteReference(
+            destinationId = TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID),
+            remotePeerId = TdlibTestData.SELF_CHAT_ID.toString(),
+            remoteMessageId = "405",
+            remoteFileReference = "55",
+            remoteFileSizeBytes = bytes.size.toLong(),
+        )
+        val wrongExpected = harness.gateway.downloadOriginal(
+            base.copy(remoteFileSizeBytes = bytes.size.toLong() + 1L),
+            ByteArrayOutputStream(),
+        ).failure()
+        assertEquals(ErrorCategory.INTEGRITY_MISMATCH, wrongExpected.category)
+
+        val zeroFileBytes = "hello".toByteArray()
+        val zeroFileMessage = TdlibTestData.documentMessage(
+            406,
+            TdlibTestData.SELF_CHAT_ID,
+            TdlibTestData.marker(),
+            sizeBytes = 0,
+            localPath = File(filesDirectory, "zero-size.bin").apply { writeBytes(zeroFileBytes) }.absolutePath,
+        )
+        backend.messages[406] = zeroFileMessage
+        backend.files[55] = (zeroFileMessage.content as TdApi.MessageDocument).document.document
+        val zeroMetadata = harness.gateway.downloadOriginal(
+            base.copy(remoteMessageId = "406", remoteFileSizeBytes = zeroFileBytes.size.toLong()),
+            ByteArrayOutputStream(),
+        ).failure()
+        assertEquals(ErrorCategory.INTEGRITY_MISMATCH, zeroMetadata.category)
+        assertTrue(harness.client.sent<TdApi.DownloadFile>().isEmpty())
+    }
+
+    @Test
     fun `downloads outside FCG session storage are rejected as an integrity failure`() = runBlocking {
         val bytes = "hello".toByteArray()
         val outside = File(harness.tempRoot, "outside.bin").apply { writeBytes(bytes) }
@@ -428,6 +565,31 @@ class TdlibTelegramGatewayTest {
 
         val invalid = harness.gateway.enumerateDestination(destination.id, "v1|bad").failure()
         assertEquals(ErrorCategory.UNKNOWN_REDACTED, invalid.category)
+    }
+
+    @Test
+    fun `enumerates only valid marked documents and ignores text or missing-file markers`() = runBlocking {
+        val marker = TdlibTestData.marker()
+        val captionWithToken = "$marker\nFCG-TOKEN=non-secret-test-token"
+        backend.history = arrayOf(
+            TdlibTestData.documentMessage(700, TdlibTestData.SELF_CHAT_ID, marker, fileId = 88),
+            textMessage(701, marker),
+            textMessage(702, captionWithToken),
+            TdlibTestData.documentMessage(703, TdlibTestData.SELF_CHAT_ID, marker, fileId = 0),
+            TdlibTestData.documentMessage(704, TdlibTestData.SELF_CHAT_ID, null, fileId = 90),
+            TdlibTestData.documentMessage(705, TdlibTestData.SELF_CHAT_ID, "malformed marker", fileId = 91),
+            TdlibTestData.documentMessage(706, TdlibTestData.SELF_CHAT_ID, captionWithToken, fileId = 89),
+        )
+        val destination = harness.gateway.listDestinations().success()
+            .single { it.kind == DestinationKind.SAVED_MESSAGES }
+
+        val page = harness.gateway.enumerateDestination(destination.id).success()
+        assertEquals(listOf("700", "706"), page.items.map { it.reference.remoteMessageId })
+        assertEquals(listOf("88", "89"), page.items.map { it.reference.remoteFileReference })
+        assertTrue(page.items.all { it.remoteAvailable })
+        assertTrue(page.items.none { it.reference.remoteFileReference.isNullOrBlank() })
+        assertTrue(page.items.all { it.marker == marker })
+        assertTrue(page.items.all { it.sizeBytes == 5L })
     }
 
     @Test

@@ -16,6 +16,7 @@ import com.google.common.truth.Truth.assertThat
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class TelegramGatewayContractTest {
@@ -338,5 +339,29 @@ class TelegramGatewayContractTest {
         assertThat(download).isNotNull()
         assertThat(download!!.bytesWritten).isEqualTo(original.size.toLong())
         assertThat(sink.toByteArray().toList()).isEqualTo(original.toList())
+    }
+
+    @Test
+    fun archiveRemoteItemRequiresFileReferenceWhenAvailable() {
+        val reference = RemoteReference(
+            destinationId = destinationId,
+            remotePeerId = "private-channel-1",
+            remoteMessageId = "message-1",
+            remoteFileReference = null,
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            ArchiveRemoteItem(reference = reference, remoteAvailable = true)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ArchiveRemoteItem(reference = reference.copy(remoteFileReference = "  "), remoteAvailable = true)
+        }
+        val unavailable = ArchiveRemoteItem(reference = reference, remoteAvailable = false)
+        assertThat(unavailable.remoteAvailable).isFalse()
+        val available = ArchiveRemoteItem(
+            reference = reference.copy(remoteFileReference = "file-1"),
+            remoteAvailable = true,
+        )
+        assertThat(available.remoteAvailable).isTrue()
+        assertThat(available.reference.remoteFileReference).isEqualTo("file-1")
     }
 }

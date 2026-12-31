@@ -4,6 +4,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -12,6 +15,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.text.AnnotatedString
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.fcg.app.platform.BackupAuthUiState
 import com.fcg.app.testItem
@@ -130,18 +134,50 @@ class BackupScreensTest {
         assertThat(unlocks).isEqualTo(1)
         assertThat(rule.onAllNodesWithText("Confirmed backups").fetchSemanticsNodes()).isEmpty()
 
-        rule.onNodeWithText("Recovery").performClick()
-        rule.onNodeWithText("Backup recovery is locked").assertExists()
-        assertThat(rule.onAllNodesWithText("Archive scans").fetchSemanticsNodes()).isEmpty()
+        // Every section is gated while locked: no protected rows, controls or setup content.
+        for ((tab, forbidden) in listOf(
+            "Queue" to listOf("No backup work items", "Pause queue"),
+            "Rules" to listOf("Automatic backup rules", "New rule"),
+            "Destinations" to listOf("No eligible destination", "Refresh destinations"),
+            "Connection" to listOf("Telegram connection", "Connect Telegram"),
+            "Recovery" to listOf("Archive scans", "Scan destination"),
+        )) {
+            rule.onNodeWithText(tab).performClick()
+            rule.waitForIdle()
+            rule.onNodeWithText(
+                if (tab == "Recovery") "Backup recovery is locked" else "Backup Gallery is locked",
+            ).assertExists()
+            for (text in forbidden) {
+                assertThat(rule.onAllNodesWithText(text).fetchSemanticsNodes()).isEmpty()
+            }
+        }
+        rule.onNodeWithText("Backup Gallery").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Backup Gallery is locked").assertExists()
+        assertThat(rule.onAllNodesWithText("Confirmed backups").fetchSemanticsNodes()).isEmpty()
+    }
 
+    @Test
+    fun unlockedHostRoutesAllSections() {
+        rule.setContent {
+            FcgTheme(darkTheme = false) {
+                BackupScreen(
+                    state = BackupUiState(gate = unlockedGate()),
+                    callbacks = BackupCallbacks(),
+                )
+            }
+        }
+        rule.onNodeWithText("Confirmed backups").assertExists()
         rule.onNodeWithText("Queue").performClick()
         rule.onNodeWithText("No backup work items").assertExists()
-        rule.onNodeWithText("Connection").performClick()
-        rule.onNodeWithText("Telegram connection").assertExists()
-        rule.onNodeWithText("Destinations").performClick()
-        rule.onNodeWithText("No eligible destination").assertExists()
         rule.onNodeWithText("Rules").performClick()
         rule.onNodeWithText("Automatic backup rules").assertExists()
+        rule.onNodeWithText("Destinations").performClick()
+        rule.onNodeWithText("No eligible destination").assertExists()
+        rule.onNodeWithText("Connection").performClick()
+        rule.onNodeWithText("Telegram connection").assertExists()
+        rule.onNodeWithText("Recovery").performClick()
+        rule.onNodeWithText("Archive scans").assertExists()
     }
 
     @Test
@@ -158,8 +194,37 @@ class BackupScreensTest {
             }
         }
         rule.waitForIdle()
-        rule.onNodeWithText("Automatic backup rules").assertExists()
+        // The requested section is selected, but locked sections still render only the gate.
+        rule.onNodeWithText("Backup Gallery is locked").assertExists()
+        assertThat(rule.onAllNodesWithText("Automatic backup rules").fetchSemanticsNodes()).isEmpty()
         assertThat(consumed).isEqualTo(1)
+    }
+
+    @Test
+    fun lockedRestoredSectionShowsOnlyGate() {
+        rule.setContent {
+            FcgTheme(darkTheme = false) {
+                BackupScreen(
+                    state = BackupUiState(
+                        gate = BackupAuthUiState(gateState = GateState.LOCKED),
+                        destinations = listOf(backupTestDestination()),
+                        workItems = listOf(workUi()),
+                        rules = listOf(sampleRule(id = "rule-secret", name = "Private rule")),
+                    ),
+                    callbacks = BackupCallbacks(),
+                    initialSection = BackupSection.QUEUE,
+                )
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Backup Gallery is locked").assertExists()
+        assertThat(rule.onAllNodesWithText("Holiday.jpg").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("No backup work items").fetchSemanticsNodes()).isEmpty()
+        rule.onNodeWithText("Rules").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Backup Gallery is locked").assertExists()
+        assertThat(rule.onAllNodesWithText("Private rule").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("Automatic backup rules").fetchSemanticsNodes()).isEmpty()
     }
 
     @Test
@@ -177,7 +242,7 @@ class BackupScreensTest {
         )
         rule.setContent {
             FcgTheme(darkTheme = false) {
-                BackupConnectionScreen(auth = state, callbacks = callbacks)
+                BackupConnectionScreen(auth = state, callbacks = callbacks, gate = unlockedGate())
             }
         }
         val expectedLabels = mapOf(
@@ -247,7 +312,7 @@ class BackupScreensTest {
         rule.setContent {
             FcgTheme(darkTheme = false) {
                 BackupDestinationsScreen(
-                    state = BackupUiState(destinations = listOf(active, ineligible)),
+                    state = BackupUiState(gate = unlockedGate(), destinations = listOf(active, ineligible)),
                     callbacks = BackupCallbacks(
                         onRefreshDestinations = { refresh++ },
                         onSelectDestination = { selected += it },
@@ -278,7 +343,7 @@ class BackupScreensTest {
         rule.setContent {
             FcgTheme(darkTheme = false) {
                 BackupRulesScreen(
-                    state = BackupUiState(rules = rules),
+                    state = BackupUiState(gate = unlockedGate(), rules = rules),
                     callbacks = BackupCallbacks(
                         onRunExistingMediaOptIn = { optIns++ },
                         onSetRuleEnabled = { id, enabled, confirmed -> enabledCalls += Triple(id.value, enabled, confirmed) },
@@ -331,6 +396,7 @@ class BackupScreensTest {
             FcgTheme(darkTheme = false) {
                 BackupQueueScreen(
                     state = BackupUiState(
+                        gate = unlockedGate(),
                         queuePaused = paused,
                         workItems = listOf(workUi(id = "w-1")),
                         destinations = listOf(backupTestDestination()),
@@ -718,6 +784,110 @@ class BackupScreensTest {
         rule.onNodeWithText("Backup recovery is locked").assertExists()
         assertThat(rule.onAllNodesWithText("Private.jpg").fetchSemanticsNodes()).isEmpty()
         assertThat(rule.onAllNodesWithText("Unavailable remote backups").fetchSemanticsNodes()).isEmpty()
+    }
+
+    @Test
+    fun lockedQueueRulesAndDestinationsHideProtectedDataAndLocalStateClearsOnLock() {
+        var gate by mutableStateOf(unlockedGate())
+        var queueCalls = 0
+        var ruleCalls = 0
+        var destinationCalls = 0
+        rule.setContent {
+            FcgTheme(darkTheme = false) {
+                Column {
+                    BackupQueueScreen(
+                        state = BackupUiState(
+                            gate = gate,
+                            workItems = listOf(workUi()),
+                            destinations = listOf(backupTestDestination()),
+                        ),
+                        callbacks = BackupCallbacks(
+                            onPauseQueue = { queueCalls++ },
+                            onResumeQueue = { queueCalls++ },
+                            onRetryWork = { queueCalls++ },
+                            onCancelWork = { queueCalls++ },
+                        ),
+                    )
+                    BackupRulesScreen(
+                        state = BackupUiState(
+                            gate = gate,
+                            rules = listOf(sampleRule(id = "rule-1", name = "Camera photos")),
+                        ),
+                        callbacks = BackupCallbacks(
+                            onSaveRule = { _, _ -> ruleCalls++ },
+                            onSetRuleEnabled = { _, _, _ -> ruleCalls++ },
+                            onDeleteRule = { ruleCalls++ },
+                            onRunExistingMediaOptIn = { ruleCalls++ },
+                        ),
+                    )
+                    BackupDestinationsScreen(
+                        state = BackupUiState(gate = gate, destinations = listOf(backupTestDestination())),
+                        callbacks = BackupCallbacks(
+                            onRefreshDestinations = { destinationCalls++ },
+                            onSelectDestination = { destinationCalls++ },
+                        ),
+                    )
+                }
+            }
+        }
+        rule.onNodeWithText("Holiday.jpg").performScrollTo().assertExists()
+        rule.onNodeWithText("New rule").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("New backup rule").assertExists()
+
+        gate = BackupAuthUiState(gateState = GateState.LOCKED)
+        rule.waitForIdle()
+        assertThat(rule.onAllNodesWithText("Backup Gallery is locked").fetchSemanticsNodes()).isNotEmpty()
+        assertThat(rule.onAllNodesWithText("Holiday.jpg").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("Pause queue").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("Camera photos").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("Automatic backup rules").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("New backup rule").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("Synthetic test destination").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("Refresh destinations").fetchSemanticsNodes()).isEmpty()
+        assertThat(queueCalls).isEqualTo(0)
+        assertThat(ruleCalls).isEqualTo(0)
+        assertThat(destinationCalls).isEqualTo(0)
+
+        // Unlocking again starts with local editor state cleared.
+        gate = unlockedGate()
+        rule.waitForIdle()
+        rule.onNodeWithText("Holiday.jpg").performScrollTo().assertExists()
+        rule.onNodeWithText("Camera photos").performScrollTo().assertExists()
+        assertThat(rule.onAllNodesWithText("Backup Gallery is locked").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("New backup rule").fetchSemanticsNodes()).isEmpty()
+    }
+
+    @Test
+    fun lockingConnectionScreenClearsTransientSensitiveInputs() {
+        var gate by mutableStateOf(unlockedGate())
+        var auth by mutableStateOf(AuthUiState(state = AuthFlowState.WAITING_PHONE_NUMBER))
+        val calls = mutableListOf<String>()
+        rule.setContent {
+            FcgTheme(darkTheme = false) {
+                BackupConnectionScreen(
+                    auth = auth,
+                    callbacks = BackupCallbacks(onSubmitPhoneNumber = { calls += it }),
+                    gate = gate,
+                )
+            }
+        }
+        rule.onNode(hasSetTextAction()).performTextInput("+15550109999")
+        rule.onNodeWithText("Continue").performScrollTo().performClick()
+        assertThat(calls).containsExactly("+15550109999")
+
+        gate = BackupAuthUiState(gateState = GateState.LOCKED)
+        rule.waitForIdle()
+        rule.onNodeWithText("Backup Gallery is locked").assertExists()
+        assertThat(rule.onAllNodesWithText("Waiting for phone number").fetchSemanticsNodes()).isEmpty()
+        assertThat(rule.onAllNodesWithText("Continue").fetchSemanticsNodes()).isEmpty()
+
+        gate = unlockedGate()
+        rule.waitForIdle()
+        rule.onNodeWithText("Waiting for phone number").assertExists()
+        rule.onNode(hasSetTextAction()).assert(
+            SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")),
+        )
     }
 
     @Test

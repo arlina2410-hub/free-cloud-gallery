@@ -78,7 +78,9 @@ class FcgAppShellTest {
         rule.onNodeWithText("Settings").performClick()
         rule.onNodeWithText("Backup rules").performClick()
         rule.onNodeWithText("Rules").assertExists()
-        rule.onNodeWithText("Automatic backup rules").assertExists()
+        // The requested section is selected, but locked sections show only the gate.
+        rule.onNodeWithText("Backup Gallery is locked").assertExists()
+        assertThat(rule.onAllNodesWithText("Automatic backup rules").fetchSemanticsNodes()).isEmpty()
     }
 
     @Test

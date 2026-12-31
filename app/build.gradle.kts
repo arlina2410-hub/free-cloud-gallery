@@ -14,8 +14,8 @@ android {
         applicationId = "com.fcg.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0-p2.2"
+        versionCode = 4
+        versionName = "0.3.1-p3.1-ui-test"
 
         // Telegram application credentials are supplied only by the private build environment.
         // Empty values keep the app fail-closed (UnconfiguredTelegramGateway); invalid non-empty

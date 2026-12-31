@@ -4,6 +4,8 @@ import com.fcg.core.model.TimeProvider
 import com.google.common.truth.Truth.assertThat
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 
@@ -139,6 +141,98 @@ class SecurityTest {
         clock.now = 7_000
         assertThat(gate.state()).isEqualTo(GateState.LOCKED)
         assertThat(gate.unlock()).isEqualTo(UnlockResult.Unlocked)
+    }
+
+    @Test
+    fun authGateLockDuringInFlightProviderIgnoresStaleSuccessAndAllowsNewAttempt() = runTest {
+        val clock = FakeClock(20_000)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var calls = 0
+        val gate = BackupGalleryAuthGate(
+            LocalAuthProvider {
+                calls++
+                if (calls == 1) {
+                    started.complete(Unit)
+                    release.await()
+                    AuthAttemptResult.Success
+                } else {
+                    AuthAttemptResult.Success
+                }
+            },
+            clock,
+        )
+        val inFlight = launch { assertThat(gate.unlock()).isEqualTo(UnlockResult.Cancelled) }
+        started.await()
+        gate.lock()
+        release.complete(Unit)
+        inFlight.join()
+        assertThat(gate.isUnlocked()).isFalse()
+        assertThat(gate.state()).isEqualTo(GateState.LOCKED)
+
+        assertThat(gate.unlock()).isEqualTo(UnlockResult.Unlocked)
+        assertThat(gate.isUnlocked()).isTrue()
+    }
+
+    @Test
+    fun authGateBackgroundDuringInFlightProviderIgnoresStaleSuccessAndAllowsNewAttempt() = runTest {
+        val clock = FakeClock(30_000)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var calls = 0
+        val gate = BackupGalleryAuthGate(
+            LocalAuthProvider {
+                calls++
+                if (calls == 1) {
+                    started.complete(Unit)
+                    release.await()
+                    AuthAttemptResult.Success
+                } else {
+                    AuthAttemptResult.Success
+                }
+            },
+            clock,
+        )
+        val inFlight = launch { assertThat(gate.unlock()).isEqualTo(UnlockResult.Cancelled) }
+        started.await()
+        gate.onAppBackgrounded()
+        release.complete(Unit)
+        inFlight.join()
+        assertThat(gate.isUnlocked()).isFalse()
+        assertThat(gate.state()).isEqualTo(GateState.LOCKED)
+
+        assertThat(gate.unlock()).isEqualTo(UnlockResult.Unlocked)
+        assertThat(gate.isUnlocked()).isTrue()
+    }
+
+    @Test
+    fun authGateStaleFailureAfterLockDoesNotCountTowardLockout() = runTest {
+        val clock = FakeClock(40_000)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var calls = 0
+        val gate = BackupGalleryAuthGate(
+            LocalAuthProvider {
+                calls++
+                if (calls == 1) {
+                    started.complete(Unit)
+                    release.await()
+                }
+                AuthAttemptResult.Failed
+            },
+            clock,
+            AuthGateConfig(maxFailedAttempts = 1, lockoutMillis = 5_000),
+        )
+        val staleAttempt = launch { assertThat(gate.unlock()).isEqualTo(UnlockResult.Cancelled) }
+        started.await()
+        gate.lock()
+        release.complete(Unit)
+        staleAttempt.join()
+        assertThat(gate.state()).isEqualTo(GateState.LOCKED)
+
+        // The stale failure did not consume the single allowed attempt; a new failure locks out.
+        assertThat(gate.unlock()).isEqualTo(UnlockResult.LockedOut(5_000))
+        assertThat(gate.state()).isEqualTo(GateState.LOCKED_OUT)
     }
 
     @Test

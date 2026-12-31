@@ -19,8 +19,12 @@ import com.fcg.core.model.WorkState
 import com.fcg.core.security.AuthAttemptResult
 import com.fcg.core.security.GateState
 import com.fcg.core.telegramapi.AuthFlowState
+import com.fcg.core.telegramapi.AuthStatus
 import com.fcg.core.telegramapi.GatewayError
+import com.fcg.core.telegramapi.GatewayResult
+import com.fcg.core.telegramapi.TelegramGateway
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
@@ -78,6 +82,19 @@ class BackupViewModelTest {
         }
     }
 
+    private fun unlock(vm: BackupViewModel) {
+        vm.unlockBackupGallery()
+        awaitState(vm) { vm.state.value.gate.gateState == GateState.UNLOCKED }
+    }
+
+    private fun awaitLockedMessage(vm: BackupViewModel, previousId: Long?) {
+        awaitState(vm) {
+            val message = vm.state.value.message
+            message != null && message.id != previousId &&
+                message.text.contains("Backup Gallery is locked")
+        }
+    }
+
     @Test
     fun authFlowMapsStatesAndNeverPersistsSensitiveInput() {
         val f = fixture(initiallyConnected = false, expectedCode = "123456", expectedPassword = "synthetic-password")
@@ -85,7 +102,13 @@ class BackupViewModelTest {
 
         assertThat(vm.state.value.auth.state).isEqualTo(AuthFlowState.DISCONNECTED)
         assertThat(vm.state.value.gate.gateState).isEqualTo(GateState.LOCKED)
+        // Connection/auth commands are part of the protected Backup surface.
+        vm.beginAuthorization()
+        awaitState(vm) { vm.state.value.message?.text?.contains("Backup Gallery is locked") == true }
+        assertThat(vm.state.value.auth.state).isEqualTo(AuthFlowState.DISCONNECTED)
+        assertThat(f.gateway.logoutCallCount).isEqualTo(0)
 
+        unlock(vm)
         vm.submitPhoneNumber("   ")
         awaitState(vm) { vm.state.value.auth.error == "Enter a phone number to continue." }
 
@@ -116,9 +139,21 @@ class BackupViewModelTest {
         assertThat(vm.state.value.toString()).doesNotContain("synthetic-password")
 
         vm.logout()
-        awaitState(vm) { vm.state.value.auth.state == AuthFlowState.DISCONNECTED && vm.state.value.message != null }
+        awaitState(vm) {
+            vm.state.value.auth.state == AuthFlowState.DISCONNECTED &&
+                vm.state.value.gate.gateState == GateState.LOCKED &&
+                vm.state.value.message != null
+        }
         assertThat(vm.state.value.message!!.text).contains("Remote backups were not deleted")
+        assertThat(f.gateway.logoutCallCount).isEqualTo(1)
+        assertThat(f.thumbnailCacheClears).isEqualTo(1)
 
+        // A locked Connection callback must not start a new authorization.
+        vm.beginAuthorization()
+        awaitState(vm) { vm.state.value.message?.text?.contains("Backup Gallery is locked") == true }
+        assertThat(vm.state.value.auth.state).isEqualTo(AuthFlowState.DISCONNECTED)
+
+        unlock(vm)
         vm.beginAuthorization()
         awaitState(vm) { vm.state.value.auth.state == AuthFlowState.WAITING_PHONE_NUMBER }
         vm.cancelAuthorization()
@@ -127,27 +162,71 @@ class BackupViewModelTest {
     }
 
     @Test
+    fun authCommandCrossingLockIsCancelledAndNeverPublishesConnectedStatus() = runBlocking {
+        val f = fixture(
+            initiallyConnected = false,
+            expectedCode = "123456",
+            expectedPassword = "synthetic-password",
+        )
+        f.gateway.beginAuthorization()
+        f.gateway.submitPhoneNumber("+15550109999")
+        f.gateway.submitVerificationCode("123456")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val gatedGateway = object : TelegramGateway by f.gateway {
+            override suspend fun submitPassword(password: String): GatewayResult<AuthStatus> {
+                val result = f.gateway.submitPassword(password)
+                entered.complete(Unit)
+                release.await()
+                return result
+            }
+        }
+        val vm = f.createViewModel(gatedGateway)
+        unlock(vm)
+        vm.submitPassword("synthetic-password")
+        entered.await()
+        assertThat(vm.state.value.auth.submitting).isTrue()
+
+        vm.lockBackupGallery()
+        assertThat(vm.state.value.gate.gateState).isEqualTo(GateState.LOCKED)
+        // The gateway already accepted the command, but the locked UI must not publish its result
+        // or retain transient auth busy state.
+        assertThat((f.gateway.authStatus() as GatewayResult.Success).value.state)
+            .isEqualTo(AuthFlowState.CONNECTED)
+        assertThat(vm.state.value.auth.isConnected).isFalse()
+        assertThat(vm.state.value.auth.accountRef).isNull()
+        assertThat(vm.state.value.auth.submitting).isFalse()
+        release.complete(Unit)
+        Unit
+    }
+
+    @Test
     fun destinationsRefreshAndSelectRequiresVerifiedEligibleDestination() {
         val f = fixture()
         f.gateway.registerDestination(backupTestDestination(id = "dst_disabled", canPost = false))
         val vm = f.createViewModel()
+        unlock(vm)
         awaitState(vm) { vm.state.value.auth.isConnected }
 
         vm.refreshDestinations()
         awaitState(vm) {
             !vm.state.value.destinationsRefreshing &&
-                vm.state.value.destinations.map { it.id.value }.containsAll(listOf("dst_test", "dst_disabled"))
+                vm.state.value.destinations.map { it.id.value }.containsAll(listOf("dst_test", "dst_disabled")) &&
+                vm.state.value.message?.text?.contains("Destinations refreshed") == true
         }
         assertThat(vm.state.value.activeDestination).isNull()
         assertThat(vm.state.value.message!!.text).contains("Destinations refreshed")
 
         vm.selectDestination(DestinationId("dst_disabled"))
-        awaitState(vm) { vm.state.value.message!!.text.startsWith("Destination not selected") }
+        awaitState(vm) { vm.state.value.message?.text?.startsWith("Destination not selected") == true }
         assertThat(vm.state.value.selectingDestinationId).isNull()
         assertThat(vm.state.value.activeDestination).isNull()
 
         vm.selectDestination(f.destination.id)
-        awaitState(vm) { vm.state.value.activeDestination?.id == f.destination.id }
+        awaitState(vm) {
+            vm.state.value.activeDestination?.id == f.destination.id &&
+                vm.state.value.message?.text?.contains("Destination selected") == true
+        }
         assertThat(vm.state.value.message!!.text).contains("Destination selected")
         assertThat(vm.state.value.selectingDestinationId).isNull()
         assertThat(vm.state.value.destinationsError).isNull()
@@ -161,6 +240,7 @@ class BackupViewModelTest {
         f.seedLocal(photo)
         f.activateDestination()
         val vm = f.createViewModel()
+        unlock(vm)
 
         val rule = sampleRule(id = "rule-1", name = "Camera photos", includeExisting = true)
         vm.saveRule(rule, userConfirmedEnable = false)
@@ -207,6 +287,7 @@ class BackupViewModelTest {
         val photo = f.localItem("m1", name = "Manual.jpg", bytes = bytes)
         f.seedLocal(photo)
         val vm = f.createViewModel()
+        unlock(vm)
 
         vm.prepareManualBackup(emptySet())
         awaitState(vm) { vm.state.value.message?.text == "Select local items to back up." }
@@ -283,18 +364,27 @@ class BackupViewModelTest {
             outcome.enqueuedWorkItemIds.single()
         }
         val vm = f.createViewModel()
+        unlock(vm)
         awaitState(vm) { vm.state.value.workItems.size == 1 }
         assertThat(vm.state.value.workItems.single().title).isEqualTo("Queue.jpg")
         assertThat(vm.state.value.queuePaused).isFalse()
 
         vm.pauseQueue()
-        awaitState(vm) { vm.state.value.queuePaused && !vm.state.value.queueBusy }
+        awaitState(vm) {
+            vm.state.value.queuePaused &&
+                !vm.state.value.queueBusy &&
+                vm.state.value.message?.text?.contains("Queue paused") == true
+        }
         assertThat(vm.state.value.message!!.text).contains("Queue paused")
         assertThat(f.queueRepository.getById(WorkItemId(workId))!!.state).isEqualTo(WorkState.PAUSED)
         awaitState(vm) { vm.state.value.workItems.singleOrNull()?.stateLabel == "Paused" }
 
         vm.resumeQueue()
-        awaitState(vm) { !vm.state.value.queuePaused && !vm.state.value.queueBusy }
+        awaitState(vm) {
+            !vm.state.value.queuePaused &&
+                !vm.state.value.queueBusy &&
+                vm.state.value.message?.text?.contains("Queue resumed") == true
+        }
         assertThat(vm.state.value.message!!.text).contains("Queue resumed")
         assertThat(f.queueRepository.getById(WorkItemId(workId))!!.state).isEqualTo(WorkState.QUEUED)
         assertThat(f.schedulerKicks).isEqualTo(1)
@@ -335,7 +425,7 @@ class BackupViewModelTest {
         f.seedRecord(id = "rb-1", name = "Cloud.jpg")
         val vm = f.createViewModel()
 
-        awaitState(vm) { vm.state.value.destinations.isNotEmpty() }
+        assertThat(vm.state.value.destinations).isEmpty()
         assertThat(vm.state.value.gate.gateState).isEqualTo(GateState.LOCKED)
         assertThat(vm.state.value.confirmedBackups).isEmpty()
 
@@ -356,9 +446,10 @@ class BackupViewModelTest {
         assertThat(vm.state.value.restorePlan).isNull()
         assertThat(vm.state.value.remoteViewer).isNull()
 
-        vm.unlockBackupGallery()
-        awaitState(vm) { vm.state.value.gate.gateState == GateState.UNLOCKED }
-        awaitState(vm) { vm.state.value.confirmedBackups.size == 1 }
+        unlock(vm)
+        awaitState(vm) {
+            vm.state.value.confirmedBackups.size == 1 && vm.state.value.destinations.isNotEmpty()
+        }
         assertThat(vm.state.value.confirmedBackups.single().record.originalDisplayName).isEqualTo("Cloud.jpg")
 
         vm.openBackupDetails(RemoteBackupId("rb-1"))
@@ -378,16 +469,40 @@ class BackupViewModelTest {
         assertThat(vm.state.value.restoreOutcomes).isEmpty()
         assertThat(vm.state.value.recovery).isEqualTo(RecoveryUiState())
         assertThat(vm.state.value.cacheStates).isEmpty()
+        assertThat(vm.state.value.cacheUsage.entryCount).isEqualTo(0)
         assertThat(vm.state.value.backupQuery).isEqualTo(BackupGalleryQuery())
-        // Destinations and connection state are not protected remote gallery content.
-        assertThat(vm.state.value.destinations).isNotEmpty()
+        assertThat(vm.state.value.destinations).isEmpty()
+        assertThat(vm.state.value.rules).isEmpty()
+        assertThat(vm.state.value.folders).isEmpty()
+        assertThat(vm.state.value.workItems).isEmpty()
+        assertThat(vm.state.value.manualBackup).isNull()
+        assertThat(vm.state.value.message).isNull()
 
-        vm.unlockBackupGallery()
-        awaitState(vm) { vm.state.value.gate.gateState == GateState.UNLOCKED && vm.state.value.confirmedBackups.size == 1 }
+        // Collectors must not repopulate protected state while locked.
+        f.seedRecord(id = "rb-late", name = "Late.jpg")
+        f.activateDestination()
+        f.seedLocal(f.localItem("late-local", name = "Late.jpg"))
+        f.saveRule(id = "late-rule", name = "Late rule")
+        val lateOutcome = f.autoBackupIngestionService.ingestScan(emptySet(), hadPriorDiscovery = true)
+        assertThat(lateOutcome.enqueued).isEqualTo(1)
+        Thread.sleep(150)
+        assertThat(vm.state.value.confirmedBackups).isEmpty()
+        assertThat(vm.state.value.destinations).isEmpty()
+        assertThat(vm.state.value.rules).isEmpty()
+        assertThat(vm.state.value.workItems).isEmpty()
+        assertThat(vm.state.value.folders).isEmpty()
+
+        unlock(vm)
+        awaitState(vm) {
+            vm.state.value.gate.gateState == GateState.UNLOCKED &&
+                vm.state.value.confirmedBackups.size == 2 &&
+                vm.state.value.destinations.isNotEmpty()
+        }
         f.authController.onAppBackgrounded()
         awaitState(vm) {
             vm.state.value.gate.gateState == GateState.LOCKED && vm.state.value.confirmedBackups.isEmpty()
         }
+        assertThat(vm.state.value.destinations).isEmpty()
     }
 
     @Test
@@ -399,7 +514,7 @@ class BackupViewModelTest {
         f.seedRecord(id = "unavailable", name = "Gone.jpg", status = RemoteBackupStatus.REMOTE_UNAVAILABLE)
         f.seedRecord(id = "deleted", name = "Deleted.jpg", status = RemoteBackupStatus.DELETED_REMOTE)
         val vm = f.createViewModel()
-        vm.unlockBackupGallery()
+        unlock(vm)
         awaitState(vm) { vm.state.value.confirmedBackups.size == 2 }
         assertThat(vm.state.value.confirmedBackups.map { it.record.id.value })
             .containsExactly("photo-a", "video-b")
@@ -450,7 +565,7 @@ class BackupViewModelTest {
         val local = f.localItem("local-1", name = "LocalKeep.jpg", bytes = bytes)
         f.seedLocal(local)
         val vm = f.createViewModel()
-        vm.unlockBackupGallery()
+        unlock(vm)
         awaitState(vm) { vm.state.value.confirmedBackups.size == 1 }
 
         vm.openRemoteViewer(record.id)
@@ -480,7 +595,10 @@ class BackupViewModelTest {
         assertThat(f.gateway.downloadCallCount).isEqualTo(1)
 
         vm.evictCachedBackup(record.id)
-        awaitState(vm) { vm.state.value.cacheUsage.entryCount == 0 }
+        awaitState(vm) {
+            vm.state.value.cacheUsage.entryCount == 0 &&
+                vm.state.value.message?.text?.contains("Remote backups and restored files are unchanged") == true
+        }
         assertThat(vm.state.value.message!!.text).contains("Remote backups and restored files are unchanged")
         assertThat(vm.state.value.cacheStates[record.id]).isEqualTo(CacheEntryState.NotCached)
         assertThat(f.gateway.storedItemCount()).isEqualTo(1)
@@ -515,7 +633,7 @@ class BackupViewModelTest {
         val file = f.uploadAndSeedRecord(id = "file-1", name = "Doc.pdf", mime = "application/pdf", bytes = "pdf".toByteArray())
         val unavailable = f.seedRecord(id = "gone-1", name = "Gone.jpg", status = RemoteBackupStatus.REMOTE_UNAVAILABLE)
         val vm = f.createViewModel()
-        vm.unlockBackupGallery()
+        unlock(vm)
         awaitState(vm) { vm.state.value.confirmedBackups.size == 2 }
 
         vm.prepareRestorePlan(listOf(photo.id, unavailable.id, photo.id))
@@ -617,7 +735,7 @@ class BackupViewModelTest {
         val second = f.uploadAndSeedRecord(id = "rec-2", name = "Two.jpg", bytes = "two".toByteArray())
         f.remoteBackupRepository.markRemoteUnavailable(second.id)
         val vm = f.createViewModel()
-        vm.unlockBackupGallery()
+        unlock(vm)
         awaitState(vm) { vm.state.value.confirmedBackups.size == 1 && vm.state.value.destinations.isNotEmpty() }
         awaitState(vm) { vm.state.value.recovery.unavailable.map { it.id } == listOf(second.id) }
 
@@ -696,7 +814,7 @@ class BackupViewModelTest {
         g.activateDestination()
         val noDelete = g.uploadAndSeedRecord(id = "nod-1", name = "NoDelete.jpg", bytes = "x".toByteArray())
         val vm2 = g.createViewModel()
-        vm2.unlockBackupGallery()
+        unlock(vm2)
         awaitState(vm2) { vm2.state.value.confirmedBackups.size == 1 }
         vm2.deleteRemoteCopy(noDelete.id)
         awaitState(vm2) { vm2.state.value.message?.text?.contains("Remote deletion is not supported") == true }
@@ -712,7 +830,7 @@ class BackupViewModelTest {
         f.seedRecord(id = "secret-1", name = "Private.jpg")
         f.authAttempt = AuthAttemptResult.Cancelled
         val vm = f.createViewModel()
-        awaitState(vm) { vm.state.value.destinations.isNotEmpty() }
+        assertThat(vm.state.value.destinations).isEmpty()
 
         vm.unlockBackupGallery()
         awaitState(vm) { vm.state.value.gate.message == "Authentication cancelled." }
@@ -732,8 +850,12 @@ class BackupViewModelTest {
         assertThat(vm.state.value.confirmedBackups).isEmpty()
 
         f.authAttempt = AuthAttemptResult.Success
-        vm.unlockBackupGallery()
-        awaitState(vm) { vm.state.value.gate.gateState == GateState.UNLOCKED && vm.state.value.confirmedBackups.size == 1 }
+        unlock(vm)
+        awaitState(vm) {
+            vm.state.value.gate.gateState == GateState.UNLOCKED &&
+                vm.state.value.confirmedBackups.size == 1 &&
+                vm.state.value.destinations.isNotEmpty()
+        }
 
         f.clock.now += 120_001L
         vm.refreshLocalAuthState()
@@ -742,5 +864,337 @@ class BackupViewModelTest {
         }
         assertThat(vm.state.value.gate.isUnlocked).isFalse()
         assertThat(vm.state.value.confirmedBackups).isEmpty()
+        assertThat(vm.state.value.destinations).isEmpty()
+    }
+
+    @Test
+    fun lockedStateChangingMethodsRejectWithoutRepositoryOrGatewayMutation() = runBlocking {
+        val f = fixture()
+        f.activateDestination()
+        f.seedLocal(f.localItem("locked-local", name = "Locked.jpg"))
+        f.saveRule(id = "locked-rule", name = "Locked rule")
+        val record = f.uploadAndSeedRecord(
+            id = "locked-rb",
+            name = "LockedRemote.jpg",
+            bytes = "locked remote".toByteArray(),
+        )
+        val vm = f.createViewModel()
+
+        val queueBefore = f.queueRepository.getAll().map { it.id to it.state }
+        val rulesBefore = f.backupRuleRepository.getRules().map { it.id to it.enabled }
+        val destinationsBefore = f.destinationRepository.getAll().map { it.id to it.activeForNewWork }
+        val recordsBefore = f.remoteBackupRepository.getAll().map { it.id to it.status }
+        val authBefore = f.gateway.authStatus()
+        assertThat(vm.state.value.gate.gateState).isEqualTo(GateState.LOCKED)
+
+        fun denied(action: () -> Unit) {
+            val previousId = vm.state.value.message?.id
+            action()
+            awaitLockedMessage(vm, previousId)
+        }
+
+        denied { vm.prepareManualBackup(emptySet()) }
+        denied { vm.updateManualBackupPolicy(NetworkPolicy.WIFI_ONLY, chargingOnly = false) }
+        denied { vm.confirmManualBackup() }
+        denied { vm.dismissManualBackup() }
+        denied { vm.refreshQueueState() }
+        denied { vm.pauseQueue() }
+        denied { vm.resumeQueue() }
+        denied { vm.retryWork(WorkItemId("missing")) }
+        denied { vm.cancelWork(WorkItemId("missing")) }
+        denied { vm.prepareRestorePlan(listOf(record.id)) }
+        denied { vm.updateRestoreTargetOption(RestoreTargetOption.DOWNLOADS) }
+        denied { vm.updateRestoreNetworkPolicy(NetworkPolicy.WIFI_ONLY, chargingOnly = false) }
+        denied { vm.setRestoreExplicitDuplicate(true) }
+        denied { vm.confirmRestorePlan() }
+        denied { vm.dismissRestorePlan() }
+        denied { vm.clearRemoteCache() }
+        denied { vm.refreshDestinations() }
+        denied { vm.selectDestination(f.destination.id) }
+        denied { vm.refreshRules() }
+        denied { vm.saveRule(sampleRule(id = "denied", name = "Denied"), userConfirmedEnable = false) }
+        denied { vm.setRuleEnabled(sampleRule(id = "missing-rule").id, enabled = true, userConfirmed = true) }
+        denied { vm.deleteRule(sampleRule(id = "missing-rule").id) }
+        denied { vm.runExistingMediaOptIn() }
+        denied { vm.refreshBackupGallery() }
+        denied { vm.openRemoteViewer(record.id) }
+        denied { vm.evictCachedBackup(record.id) }
+        denied { vm.loadRecovery() }
+        denied { vm.startArchiveScan() }
+        denied { vm.resumeArchiveScan(ArchiveScanId("missing-scan")) }
+        denied { vm.verifyRemote(record.id) }
+        denied { vm.reconcileAvailability() }
+        denied { vm.deleteRemoteCopy(record.id) }
+        denied { vm.beginAuthorization() }
+        denied { vm.submitPhoneNumber("+15550109999") }
+        denied { vm.submitVerificationCode("123456") }
+        denied { vm.submitPassword("synthetic-password") }
+        denied { vm.cancelAuthorization() }
+        denied { vm.logout() }
+
+        assertThat(f.queueRepository.getAll().map { it.id to it.state }).isEqualTo(queueBefore)
+        assertThat(f.backupRuleRepository.getRules().map { it.id to it.enabled }).isEqualTo(rulesBefore)
+        assertThat(f.destinationRepository.getAll().map { it.id to it.activeForNewWork })
+            .isEqualTo(destinationsBefore)
+        assertThat(f.remoteBackupRepository.getAll().map { it.id to it.status }).isEqualTo(recordsBefore)
+        assertThat(f.gateway.authStatus()).isEqualTo(authBefore)
+        assertThat(f.gateway.logoutCallCount).isEqualTo(0)
+        assertThat(f.authProviderCalls).isEqualTo(0)
+        assertThat(f.thumbnailCacheClears).isEqualTo(0)
+        assertThat(vm.state.value.confirmedBackups).isEmpty()
+        assertThat(vm.state.value.restorePlan).isNull()
+        assertThat(vm.state.value.manualBackup).isNull()
+        assertThat(vm.state.value.workItems).isEmpty()
+        assertThat(vm.state.value.destinations).isEmpty()
+        assertThat(vm.state.value.rules).isEmpty()
+        assertThat(f.gateway.storedItemCount()).isEqualTo(1)
+    }
+
+    @Test
+    fun manualBackupRequiresUnlockAndSheetStateIsClearedOnLock() = runBlocking {
+        val f = fixture()
+        f.activateDestination()
+        val photo = f.localItem("manual-lock", name = "ManualLock.jpg")
+        f.seedLocal(photo)
+        val vm = f.createViewModel()
+
+        val blockedId = vm.state.value.message?.id
+        vm.prepareManualBackup(setOf(photo.first.id))
+        awaitLockedMessage(vm, blockedId)
+        assertThat(vm.state.value.manualBackup).isNull()
+        assertThat(f.queueRepository.getAll()).isEmpty()
+
+        unlock(vm)
+        awaitState(vm) { vm.state.value.destinations.isNotEmpty() }
+        vm.prepareManualBackup(setOf(photo.first.id))
+        awaitState(vm) { vm.state.value.manualBackup?.hasReadyItems == true }
+
+        vm.lockBackupGallery()
+        assertThat(vm.state.value.gate.gateState).isEqualTo(GateState.LOCKED)
+        assertThat(vm.state.value.manualBackup).isNull()
+
+        val confirmId = vm.state.value.message?.id
+        vm.confirmManualBackup()
+        awaitLockedMessage(vm, confirmId)
+        Thread.sleep(100)
+        assertThat(f.queueRepository.getAll()).isEmpty()
+        assertThat(vm.state.value.manualBackup).isNull()
+    }
+
+    @Test
+    fun restorePlanAndConfirmAbortAcrossLockBoundary() = runBlocking {
+        val f = fixture()
+        f.activateDestination()
+        val first = f.uploadAndSeedRecord(id = "race-a", name = "RaceA.jpg", bytes = "a".toByteArray())
+        val second = f.uploadAndSeedRecord(id = "race-b", name = "RaceB.jpg", bytes = "b".toByteArray())
+        val vm = f.createViewModel()
+        unlock(vm)
+        awaitState(vm) { vm.state.value.confirmedBackups.size == 2 && vm.state.value.destinations.isNotEmpty() }
+
+        vm.prepareRestorePlan(listOf(first.id, second.id))
+        awaitState(vm) {
+            val plan = vm.state.value.restorePlan
+            plan != null && plan.records.size == 2 && plan.preflightByBackup.values.all { it == PreflightOutcome.Ready }
+        }
+        vm.lockBackupGallery()
+        assertThat(vm.state.value.restorePlan).isNull()
+        assertThat(vm.state.value.restoreOutcomes).isEmpty()
+
+        val blockedId = vm.state.value.message?.id
+        vm.confirmRestorePlan()
+        awaitLockedMessage(vm, blockedId)
+        Thread.sleep(150)
+        assertThat(f.queueRepository.getAll()).isEmpty()
+
+        // Unlock, prepare again, then lock while confirm is pending. No further step may run and
+        // no stale captured plan or outcome may survive the lock boundary.
+        unlock(vm)
+        awaitState(vm) { vm.state.value.confirmedBackups.size == 2 }
+        vm.prepareRestorePlan(listOf(first.id, second.id))
+        awaitState(vm) {
+            val plan = vm.state.value.restorePlan
+            plan != null && plan.preflightByBackup.values.all { it == PreflightOutcome.Ready }
+        }
+        vm.confirmRestorePlan()
+        vm.lockBackupGallery()
+        Thread.sleep(250)
+        val restoreCountAfterLock = f.queueRepository.getAll().count { it.operation == WorkOperation.RESTORE }
+        assertThat(vm.state.value.gate.gateState).isEqualTo(GateState.LOCKED)
+        assertThat(vm.state.value.restorePlan).isNull()
+        assertThat(vm.state.value.restoreOutcomes).isEmpty()
+        assertThat(vm.state.value.message?.text?.contains("Queued") ?: false).isFalse()
+        // At most the in-flight item may have committed before the lock; the second step must not run.
+        assertThat(restoreCountAfterLock).isAtMost(1)
+        Thread.sleep(150)
+        assertThat(f.queueRepository.getAll().count { it.operation == WorkOperation.RESTORE })
+            .isEqualTo(restoreCountAfterLock)
+    }
+
+    @Test
+    fun cacheClearRequiresAuthorizationAndLockClearsOnlyUiCacheState() = runBlocking {
+        val f = fixture()
+        f.activateDestination()
+        val record = f.uploadAndSeedRecord(id = "cache-auth", name = "CacheAuth.jpg", bytes = "cached".toByteArray())
+        val vm = f.createViewModel()
+        unlock(vm)
+        awaitState(vm) { vm.state.value.confirmedBackups.size == 1 && vm.state.value.destinations.isNotEmpty() }
+        vm.openRemoteViewer(record.id)
+        awaitState(vm) { vm.state.value.remoteViewer != null }
+        vm.requestRemoteViewerFetch()
+        awaitState(vm) { vm.state.value.cacheStates[record.id] is CacheEntryState.Cached }
+        assertThat(f.remoteMediaCache.usage().entryCount).isEqualTo(1)
+
+        vm.lockBackupGallery()
+        assertThat(vm.state.value.cacheStates).isEmpty()
+        assertThat(vm.state.value.cacheUsage.entryCount).isEqualTo(0)
+        // Locking clears protected UI state; the app-private cache entry is not deleted by lock itself.
+        assertThat(f.remoteMediaCache.usage().entryCount).isEqualTo(1)
+
+        val blockedId = vm.state.value.message?.id
+        vm.clearRemoteCache()
+        awaitLockedMessage(vm, blockedId)
+        assertThat(f.remoteMediaCache.usage().entryCount).isEqualTo(1)
+
+        unlock(vm)
+        awaitState(vm) { vm.state.value.cacheStates[record.id] is CacheEntryState.Cached }
+        vm.clearRemoteCache()
+        awaitState(vm) { vm.state.value.message?.text?.startsWith("Cleared ") == true }
+        assertThat(f.remoteMediaCache.usage().entryCount).isEqualTo(0)
+        assertThat(f.remoteMediaCache.state.value[record.id]).isEqualTo(CacheEntryState.NotCached)
+        assertThat(vm.state.value.cacheUsage.entryCount).isEqualTo(0)
+        assertThat(f.gateway.storedItemCount()).isEqualTo(1)
+    }
+
+    @Test
+    fun logoutLocksClearsProtectedStateAndCachesAndRemovesStaleSessionUi() = runBlocking {
+        val f = fixture()
+        f.activateDestination()
+        val photo = f.localItem("logout-local", name = "Logout.jpg")
+        f.seedLocal(photo)
+        f.saveRule(id = "logout-rule", name = "Logout rule")
+        val record = f.uploadAndSeedRecord(id = "logout-rb", name = "LogoutRemote.jpg", bytes = "remote".toByteArray())
+        val outcome = f.autoBackupIngestionService.ingestScan(emptySet(), hadPriorDiscovery = true)
+        assertThat(outcome.enqueued).isEqualTo(1)
+        val vm = f.createViewModel()
+        unlock(vm)
+        awaitState(vm) {
+            vm.state.value.confirmedBackups.size == 1 &&
+                vm.state.value.destinations.isNotEmpty() &&
+                vm.state.value.rules.isNotEmpty() &&
+                vm.state.value.workItems.isNotEmpty()
+        }
+        vm.prepareRestorePlan(listOf(record.id))
+        awaitState(vm) { vm.state.value.restorePlan != null }
+        vm.prepareManualBackup(setOf(photo.first.id))
+        awaitState(vm) { vm.state.value.manualBackup?.hasReadyItems == true }
+        vm.openRemoteViewer(record.id)
+        awaitState(vm) { vm.state.value.remoteViewer != null }
+        vm.requestRemoteViewerFetch()
+        awaitState(vm) { vm.state.value.cacheStates[record.id] is CacheEntryState.Cached }
+        assertThat(f.remoteMediaCache.usage().entryCount).isEqualTo(1)
+
+        vm.logout()
+        awaitState(vm) {
+            vm.state.value.gate.gateState == GateState.LOCKED &&
+                vm.state.value.auth.state == AuthFlowState.DISCONNECTED &&
+                vm.state.value.message?.text?.contains("Disconnected locally") == true
+        }
+        assertThat(vm.state.value.auth.accountRef).isNull()
+        assertThat(vm.state.value.auth.isConnected).isFalse()
+        assertThat(vm.state.value.destinations).isEmpty()
+        assertThat(vm.state.value.rules).isEmpty()
+        assertThat(vm.state.value.folders).isEmpty()
+        assertThat(vm.state.value.workItems).isEmpty()
+        assertThat(vm.state.value.confirmedBackups).isEmpty()
+        assertThat(vm.state.value.cacheStates).isEmpty()
+        assertThat(vm.state.value.cacheUsage.entryCount).isEqualTo(0)
+        assertThat(vm.state.value.remoteViewer).isNull()
+        assertThat(vm.state.value.restorePlan).isNull()
+        assertThat(vm.state.value.manualBackup).isNull()
+        assertThat(vm.state.value.recovery).isEqualTo(RecoveryUiState())
+        assertThat(vm.state.value.message!!.text).contains("Remote backups were not deleted")
+        assertThat(f.gateway.logoutCallCount).isEqualTo(1)
+        assertThat(f.thumbnailCacheClears).isEqualTo(1)
+        assertThat(f.remoteMediaCache.usage().entryCount).isEqualTo(0)
+        assertThat(f.remoteMediaCache.state.value[record.id]).isEqualTo(CacheEntryState.NotCached)
+        assertThat(f.cacheDir.walkTopDown().filter { it.isFile }.toList()).isEmpty()
+
+        // A locked collector must not expose newly loaded data from a different session/account.
+        f.seedRecord(id = "logout-late", name = "LateRemote.jpg")
+        Thread.sleep(150)
+        assertThat(vm.state.value.confirmedBackups).isEmpty()
+        assertThat(vm.state.value.destinations).isEmpty()
+        assertThat(vm.state.value.rules).isEmpty()
+    }
+
+    @Test
+    fun logoutGatewayFailureStillLocksClearsCachesAndReportsLocalOnly() = runBlocking {
+        val f = fixture()
+        f.activateDestination()
+        val record = f.uploadAndSeedRecord(id = "logout-fail", name = "LogoutFail.jpg", bytes = "remote".toByteArray())
+        val vm = f.createViewModel()
+        unlock(vm)
+        awaitState(vm) { vm.state.value.confirmedBackups.size == 1 }
+        vm.openRemoteViewer(record.id)
+        awaitState(vm) { vm.state.value.remoteViewer != null }
+        vm.requestRemoteViewerFetch()
+        awaitState(vm) { vm.state.value.cacheStates[record.id] is CacheEntryState.Cached }
+
+        f.gateway.failNextLogout = GatewayError(ErrorCategory.NETWORK_UNAVAILABLE, safeDetail = "Offline")
+        vm.logout()
+        awaitState(vm) {
+            vm.state.value.gate.gateState == GateState.LOCKED &&
+                vm.state.value.auth.state == AuthFlowState.DISCONNECTED &&
+                vm.state.value.message?.text?.contains("could not be confirmed") == true
+        }
+        assertThat(vm.state.value.auth.accountRef).isNull()
+        assertThat(vm.state.value.message!!.text).contains("Remote backups were not deleted")
+        assertThat(vm.state.value.message!!.text).doesNotContain("remote logout succeeded")
+        assertThat(vm.state.value.confirmedBackups).isEmpty()
+        assertThat(vm.state.value.destinations).isEmpty()
+        assertThat(vm.state.value.cacheStates).isEmpty()
+        assertThat(f.gateway.logoutCallCount).isEqualTo(1)
+        assertThat(f.thumbnailCacheClears).isEqualTo(1)
+        assertThat(f.remoteMediaCache.usage().entryCount).isEqualTo(0)
+        assertThat(f.remoteMediaCache.state.value[record.id]).isEqualTo(CacheEntryState.NotCached)
+        assertThat((f.gateway.authStatus() as GatewayResult.Success).value.state)
+            .isEqualTo(AuthFlowState.DISCONNECTED)
+    }
+
+    @Test
+    fun logoutUnconfirmedSuccessAndLockedLogoutNeverClaimSuccessOrClearCaches() = runBlocking {
+        val f = fixture()
+        f.activateDestination()
+        val record = f.uploadAndSeedRecord(id = "logout-unconfirmed", name = "Unconfirmed.jpg", bytes = "r".toByteArray())
+        val vm = f.createViewModel()
+        unlock(vm)
+        awaitState(vm) { vm.state.value.confirmedBackups.size == 1 }
+        vm.openRemoteViewer(record.id)
+        awaitState(vm) { vm.state.value.remoteViewer != null }
+        vm.requestRemoteViewerFetch()
+        awaitState(vm) { vm.state.value.cacheStates[record.id] is CacheEntryState.Cached }
+
+        vm.lockBackupGallery()
+        // A locked logout callback must not clear the remote cache or call the gateway.
+        val blockedId = vm.state.value.message?.id
+        vm.logout()
+        awaitLockedMessage(vm, blockedId)
+        assertThat(f.gateway.logoutCallCount).isEqualTo(0)
+        assertThat(f.thumbnailCacheClears).isEqualTo(0)
+        assertThat(f.remoteMediaCache.usage().entryCount).isEqualTo(1)
+
+        unlock(vm)
+        awaitState(vm) { vm.state.value.cacheStates[record.id] is CacheEntryState.Cached }
+        f.gateway.logoutCouldNotBeConfirmed = true
+        vm.logout()
+        awaitState(vm) {
+            vm.state.value.gate.gateState == GateState.LOCKED &&
+                vm.state.value.message?.text?.contains("could not be confirmed") == true
+        }
+        assertThat(vm.state.value.message!!.text).contains("Remote backups were not deleted")
+        assertThat(f.gateway.logoutCallCount).isEqualTo(1)
+        assertThat(f.thumbnailCacheClears).isEqualTo(1)
+        assertThat(f.remoteMediaCache.usage().entryCount).isEqualTo(0)
+        assertThat(f.remoteMediaCache.state.value[record.id]).isEqualTo(CacheEntryState.NotCached)
     }
 }

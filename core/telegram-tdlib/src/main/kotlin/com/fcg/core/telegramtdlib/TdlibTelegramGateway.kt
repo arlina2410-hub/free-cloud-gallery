@@ -363,8 +363,19 @@ class TdlibTelegramGateway internal constructor(
                 ),
             )
         val file = document.document.document
+        val storedFileReference = reference.remoteFileReference?.takeIf { it.isNotBlank() }
+            ?: return@guarded integrityFailure("The stored remote file reference is missing")
+        if (file.id <= 0) {
+            return@guarded integrityFailure("The remote document has no valid Telegram file identifier")
+        }
+        if (file.id.toString() != storedFileReference) {
+            return@guarded integrityFailure("The remote document file identifier no longer matches the stored reference")
+        }
         val expectedSize = reference.remoteFileSizeBytes
-        if (expectedSize != null && file.size > 0 && expectedSize != file.size) {
+        if (file.size < 0) {
+            return@guarded integrityFailure("Telegram reported an invalid remote document size")
+        }
+        if (expectedSize != null && file.size != expectedSize) {
             return@guarded integrityFailure("The remote document size no longer matches the stored reference")
         }
         val downloaded = session.downloadFile(file.id)
@@ -417,6 +428,9 @@ class TdlibTelegramGateway internal constructor(
         }
         if (expectedSize != null && total != expectedSize) {
             return@guarded integrityFailure("The downloaded byte count differs from the stored reference")
+        }
+        if (file.size > 0 && total != file.size) {
+            return@guarded integrityFailure("The downloaded byte count differs from Telegram's document size")
         }
         if (downloaded.size > 0 && total != downloaded.size) {
             return@guarded integrityFailure("The downloaded byte count differs from Telegram's file size")
@@ -958,28 +972,28 @@ class TdlibTelegramGateway internal constructor(
     ): List<ArchiveRemoteItem> {
         val items = ArrayList<ArchiveRemoteItem>(messages.size)
         for (message in messages) {
-            val caption = when (val content = message.content) {
-                is TdApi.MessageDocument -> content.caption?.text
-                is TdApi.MessageText -> content.text.text
-                else -> null
-            }
-            val marker = TdlibCaption.markerFrom(caption) ?: continue
+            // Conservative OD-P3-05 default (pending owner ratification): only marked document
+            // messages with a positive Telegram file id are restorable archive entries. Text-only
+            // marker messages and document messages without retrievable file identity are ignored
+            // instead of being exposed as remotely available with a null file reference.
+            val document = message.content as? TdApi.MessageDocument ?: continue
+            val marker = TdlibCaption.markerFrom(document.caption?.text) ?: continue
             if (ArchiveMarkerCodec.decode(marker) == null) continue
-            val document = message.content as? TdApi.MessageDocument
-            val file = document?.document?.document
-            val size = file?.size?.takeIf { it > 0 }
+            val file = document.document.document
+            if (file.id <= 0) continue
+            val size = file.size.takeIf { it > 0 }
             val reference = RemoteReference(
                 destinationId = destinationId,
                 remotePeerId = (chatId ?: message.chatId).toString(),
                 remoteMessageId = message.id.toString(),
-                remoteFileReference = file?.id?.toString(),
+                remoteFileReference = file.id.toString(),
                 remoteFileSizeBytes = size,
             )
             items += ArchiveRemoteItem(
                 reference = reference,
                 marker = marker,
-                originalDisplayName = document?.document?.fileName,
-                mimeType = document?.document?.mimeType,
+                originalDisplayName = document.document.fileName,
+                mimeType = document.document.mimeType,
                 sizeBytes = size,
                 uploadedAtMillis = message.date.toLong() * 1_000L,
                 remoteAvailable = true,
