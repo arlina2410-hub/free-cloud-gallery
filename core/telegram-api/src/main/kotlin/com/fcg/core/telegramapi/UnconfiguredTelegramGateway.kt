@@ -7,20 +7,36 @@ import com.fcg.core.model.RemoteReference
 import java.io.OutputStream
 
 /**
- * Production-safe default while OD-01/OD-02 (Telegram integration method and policy compliance)
- * remain unresolved. It makes no network calls, holds no credentials and fails closed.
+ * Production-safe fail-closed gateway used when the build did not supply a configured live
+ * integration. It makes no network calls, holds no credentials and reports the build-time reason
+ * so the UI does not have to guess from a generic message.
  */
-class UnconfiguredTelegramGateway : TelegramGateway {
+class UnconfiguredTelegramGateway(
+    unavailableDetail: String = DEFAULT_UNAVAILABLE_DETAIL,
+    private val unavailableReason: AuthUnavailableReason = AuthUnavailableReason.NOT_CONFIGURED,
+) : TelegramGateway {
+    private val detail = unavailableDetail.trim().also {
+        require(it.isNotEmpty()) { "unavailableDetail must not be blank" }
+    }
+
+    init {
+        require(
+            unavailableReason == AuthUnavailableReason.NOT_CONFIGURED ||
+                unavailableReason == AuthUnavailableReason.INVALID_CONFIGURATION,
+        ) { "UnconfiguredTelegramGateway only supports configuration-related reasons" }
+    }
+
     private val notConfigured = GatewayError(
         category = ErrorCategory.AUTH_REQUIRED,
-        safeDetail = "No Telegram integration adapter is configured; Telegram feasibility is unresolved",
+        safeDetail = detail,
     )
 
     private val unavailableStatus = GatewayResult.Success(
         AuthStatus(
             state = AuthFlowState.UNAVAILABLE,
             accountRef = null,
-            safeDetail = "No Telegram integration adapter is configured",
+            safeDetail = detail,
+            unavailableReason = unavailableReason,
         ),
     )
 
@@ -80,4 +96,9 @@ class UnconfiguredTelegramGateway : TelegramGateway {
 
     override suspend fun checkRemoteAvailability(reference: RemoteReference): GatewayResult<RemoteAvailabilityStatus> =
         GatewayResult.Failure(notConfigured)
+
+    companion object {
+        const val DEFAULT_UNAVAILABLE_DETAIL =
+            "Telegram integration is not configured in this build; no network request was made"
+    }
 }

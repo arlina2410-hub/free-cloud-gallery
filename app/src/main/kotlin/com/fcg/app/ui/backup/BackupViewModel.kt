@@ -434,6 +434,7 @@ class BackupViewModel(
                         state = status.state,
                         accountRef = status.accountRef,
                         safeDetail = status.safeDetail,
+                        unavailableReason = status.unavailableReason,
                         refreshing = false,
                         submitting = false,
                         error = null,

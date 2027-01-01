@@ -64,8 +64,30 @@ jobs:
           cache-disabled: false
           cache-read-only: false
 
+      - name: Check Telegram build credential availability (values never logged)
+        shell: bash
+        env:
+          FCG_TELEGRAM_API_ID: ${{ secrets.FCG_TELEGRAM_API_ID }}
+          FCG_TELEGRAM_API_HASH: ${{ secrets.FCG_TELEGRAM_API_HASH }}
+        run: |
+          set -euo pipefail
+          if [ -n "${FCG_TELEGRAM_API_ID}" ] && [ -n "${FCG_TELEGRAM_API_HASH}" ]; then
+            echo "Telegram build credentials are available to this run; values are not logged."
+          elif [ -z "${FCG_TELEGRAM_API_ID}" ] && [ -z "${FCG_TELEGRAM_API_HASH}" ]; then
+            echo "Telegram build credentials are not available to this run; the APK will stay fail-closed."
+          else
+            echo "::error::Exactly one of FCG_TELEGRAM_API_ID and FCG_TELEGRAM_API_HASH is available. Configure both repository Actions Secrets."
+            exit 1
+          fi
+
+      # Repository Actions Secrets are mapped only into the Gradle step that compiles the debug APK.
+      # Fork pull requests receive no repository secrets, so their builds stay fail-closed. Never echo
+      # these values; the validation step below inspects only whether BuildConfig fields are non-empty.
       - name: Run unit tests, lint and assemble debug APK
         timeout-minutes: 35
+        env:
+          FCG_TELEGRAM_API_ID: ${{ secrets.FCG_TELEGRAM_API_ID }}
+          FCG_TELEGRAM_API_HASH: ${{ secrets.FCG_TELEGRAM_API_HASH }}
         run: >-
           ./gradlew
           :core:model:test
@@ -81,12 +103,34 @@ jobs:
           assembleDebug
           --no-daemon
 
-      - name: Verify debug APK exists
+      - name: Verify debug APK contents and Telegram build configuration
         shell: bash
+        env:
+          FCG_TELEGRAM_API_ID: ${{ secrets.FCG_TELEGRAM_API_ID }}
+          FCG_TELEGRAM_API_HASH: ${{ secrets.FCG_TELEGRAM_API_HASH }}
         run: |
           set -euo pipefail
-          test -s app/build/outputs/apk/debug/app-debug.apk
-          ls -l app/build/outputs/apk/debug/app-debug.apk
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "${APK}"
+          ls -l "${APK}"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            unzip -l "${APK}" | grep -q "lib/${abi}/libtdjni.so"
+          done
+          if unzip -l "${APK}" | grep -qiE "td\.binlog|tdlib.*db|fcg\.db"; then
+            echo "::error::Unexpected session or database file found inside APK"
+            exit 1
+          fi
+          BUILD_CONFIG="app/build/generated/source/buildConfig/debug/com/fcg/app/BuildConfig.java"
+          test -f "${BUILD_CONFIG}"
+          if [ -n "${FCG_TELEGRAM_API_ID}" ] && [ -n "${FCG_TELEGRAM_API_HASH}" ]; then
+            if grep -q 'TELEGRAM_API_ID = ""' "${BUILD_CONFIG}" || grep -q 'TELEGRAM_API_HASH = ""' "${BUILD_CONFIG}"; then
+              echo "::error::Telegram credentials were available to this run but the generated BuildConfig is empty."
+              exit 1
+            fi
+            echo "Verified debug APK contains TDLib native libraries for all ABIs and the configured Telegram gateway."
+          else
+            echo "Verified debug APK contains TDLib native libraries for all ABIs and remains fail-closed (credentials unavailable to this run)."
+          fi
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -8,7 +8,6 @@ import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -110,12 +109,6 @@ fun FcgApp(container: AppContainer) {
     val backupViewModel: BackupViewModel = viewModel(factory = BackupViewModel.factory(container))
     val backupState by backupViewModel.state.collectAsStateWithLifecycle()
     val backupCallbacks = remember(backupViewModel) { BackupCallbacks.from(backupViewModel) }
-    var backupSurfaceVisible by remember { mutableStateOf(false) }
-    val secureBackupSurface = backupSurfaceVisible ||
-        backupState.remoteViewer != null ||
-        backupState.restorePlan != null ||
-        backupState.manualBackup != null ||
-        backupState.detailsBackup != null
 
     val systemDark = isSystemInDarkTheme()
     val darkTheme = when (preferences.theme) {
@@ -132,24 +125,6 @@ fun FcgApp(container: AppContainer) {
         WindowCompat.getInsetsController(window, view).apply {
             isAppearanceLightStatusBars = !darkTheme
             isAppearanceLightNavigationBars = !darkTheme
-        }
-    }
-
-    // Remote metadata and confirmed backup surfaces are excluded from screenshots and recents
-    // thumbnails while visible (OD-13 / T07). The flag is cleared when leaving those surfaces.
-    DisposableEffect(activity, secureBackupSurface) {
-        val window = activity?.window
-        if (window != null) {
-            if (secureBackupSurface) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            } else {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            }
-        }
-        onDispose {
-            if (secureBackupSurface) {
-                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            }
         }
     }
 
@@ -297,7 +272,6 @@ fun FcgApp(container: AppContainer) {
                         onSetReducedMotion = container.uiPreferences::setReducedMotion,
                         backupState = backupState,
                         backupCallbacks = backupCallbacks,
-                        onBackupSurfaceChanged = { backupSurfaceVisible = it },
                     )
                 }
             }
@@ -374,18 +348,10 @@ internal fun AppShell(
     onSetReducedMotion: (com.fcg.app.platform.ReducedMotionMode) -> Unit,
     backupState: BackupUiState = BackupUiState(),
     backupCallbacks: BackupCallbacks = BackupCallbacks(),
-    onBackupSurfaceChanged: (Boolean) -> Unit = {},
 ) {
     var tab by rememberSaveable { mutableStateOf(ShellTab.LOCAL) }
     var backupRouteRequest by remember { mutableStateOf<BackupRoute?>(null) }
     val colors = FcgTheme.colors
-
-    LaunchedEffect(tab) {
-        onBackupSurfaceChanged(tab == ShellTab.BACKUP)
-    }
-    DisposableEffect(Unit) {
-        onDispose { onBackupSurfaceChanged(false) }
-    }
 
     BackHandler(enabled = tab != ShellTab.LOCAL) { tab = ShellTab.LOCAL }
 

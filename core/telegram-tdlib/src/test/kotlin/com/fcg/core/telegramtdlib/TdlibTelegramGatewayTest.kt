@@ -5,6 +5,7 @@ import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.RemoteReference
 import com.fcg.core.model.Sha256
 import com.fcg.core.telegramapi.AuthFlowState
+import com.fcg.core.telegramapi.AuthUnavailableReason
 import com.fcg.core.telegramapi.ContentStreamProvider
 import com.fcg.core.telegramapi.GatewayResult
 import com.fcg.core.telegramapi.RemoteAvailabilityStatus
@@ -781,6 +782,7 @@ class TdlibTelegramGatewayTest {
         }
         val status = harness.gateway.authStatus().success()
         assertEquals(AuthFlowState.UNAVAILABLE, status.state)
+        assertEquals(AuthUnavailableReason.ACCOUNT_NOT_REGISTERED, status.unavailableReason)
         assertTrue(status.safeDetail.orEmpty().contains("does not create new Telegram accounts"))
     }
 
@@ -794,6 +796,7 @@ class TdlibTelegramGatewayTest {
         }
         val status = harness.gateway.authStatus().success()
         assertEquals(AuthFlowState.UNAVAILABLE, status.state)
+        assertEquals(AuthUnavailableReason.QR_CONFIRMATION_REQUIRED, status.unavailableReason)
         assertTrue(status.safeDetail.orEmpty().contains("QR confirmation"))
         assertFalse(status.safeDetail.orEmpty().contains("tg://login"))
     }
@@ -808,6 +811,7 @@ class TdlibTelegramGatewayTest {
         }
         val status = harness.gateway.authStatus().success()
         assertEquals(AuthFlowState.UNAVAILABLE, status.state)
+        assertEquals(AuthUnavailableReason.PREMIUM_PURCHASE_REQUIRED, status.unavailableReason)
         assertTrue(status.safeDetail.orEmpty().contains("Premium"))
     }
 }

@@ -1,6 +1,7 @@
 package com.fcg.core.telegramtdlib
 
 import com.fcg.core.telegramapi.AuthFlowState
+import com.fcg.core.telegramapi.AuthUnavailableReason
 import kotlinx.coroutines.runBlocking
 import org.drinkless.tdlib.TdApi
 import org.junit.After
@@ -101,6 +102,19 @@ class TdlibSessionTest {
     }
 
     @Test
+    fun `status before initialization reports structured not-initialized reason`() = runBlocking {
+        val session = session()
+        try {
+            val status = session.status()
+            assertEquals(AuthFlowState.UNAVAILABLE, status.state)
+            assertEquals(AuthUnavailableReason.NOT_INITIALIZED, status.unavailableReason)
+            assertEquals("The Telegram session is not initialized", status.safeDetail)
+        } finally {
+            session.shutdown()
+        }
+    }
+
+    @Test
     fun `unsupported authorization challenge fails closed without leaking details`() = runBlocking {
         harness.factory.responder = { function ->
             when (function) {
@@ -115,6 +129,7 @@ class TdlibSessionTest {
             session.ensureStarted()
             val status = session.status()
             assertEquals(AuthFlowState.UNAVAILABLE, status.state)
+            assertEquals(AuthUnavailableReason.QR_CONFIRMATION_REQUIRED, status.unavailableReason)
             assertFalse(status.safeDetail.orEmpty().contains("secret-confirmation-link"))
             assertFalse(status.safeDetail.orEmpty().contains("https://"))
         } finally {

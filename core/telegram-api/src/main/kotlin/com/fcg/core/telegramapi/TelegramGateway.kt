@@ -26,12 +26,35 @@ enum class AuthFlowState {
     UNAVAILABLE,
 }
 
+/**
+ * Structured reason for [AuthFlowState.UNAVAILABLE]. It lets the UI distinguish a build without
+ * Telegram application credentials from a configured client that is initializing or waiting on an
+ * unsupported/limited Telegram authorization step, without parsing human-readable detail text.
+ */
+enum class AuthUnavailableReason {
+    NOT_CONFIGURED,
+    INVALID_CONFIGURATION,
+    NOT_INITIALIZED,
+    INITIALIZING,
+    ACCOUNT_NOT_REGISTERED,
+    QR_CONFIRMATION_REQUIRED,
+    PREMIUM_PURCHASE_REQUIRED,
+    UNSUPPORTED_STATE,
+}
+
 /** Non-secret auth status returned to FCG. */
 data class AuthStatus(
     val state: AuthFlowState,
     val accountRef: String? = null,
     val safeDetail: String? = null,
-)
+    val unavailableReason: AuthUnavailableReason? = null,
+) {
+    init {
+        require(unavailableReason == null || state == AuthFlowState.UNAVAILABLE) {
+            "unavailableReason is only valid when state is UNAVAILABLE"
+        }
+    }
+}
 
 /** Redacted error returned across the gateway boundary. */
 data class GatewayError(

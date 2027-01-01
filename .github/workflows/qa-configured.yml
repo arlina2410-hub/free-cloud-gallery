@@ -4,7 +4,8 @@ name: FCG Configured QA Build
 # verified against official upstream release tags in .github/workflows/ci.yml.
 # This workflow is manually triggered (workflow_dispatch) and builds a configured QA debug APK
 # using repository Actions Secrets (FCG_TELEGRAM_API_ID, FCG_TELEGRAM_API_HASH).
-# Ordinary CI (.github/workflows/ci.yml) remains unconfigured and fail-closed.
+# Ordinary CI (.github/workflows/ci.yml) maps the same secrets when available to a run; fork pull
+# requests receive no repository secrets and remain unconfigured and fail-closed.
 
 on:
   workflow_dispatch:

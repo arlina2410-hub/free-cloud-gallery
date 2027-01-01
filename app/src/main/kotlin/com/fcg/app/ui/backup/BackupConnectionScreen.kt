@@ -109,7 +109,7 @@ fun BackupConnectionScreen(
                         modifier = Modifier.semantics { heading() },
                     )
                     Text(
-                        text = BackupFormatting.authStateLabel(auth.state),
+                        text = BackupFormatting.authStateLabel(auth.state, auth.unavailableReason),
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.primary,
                     )
@@ -122,15 +122,18 @@ fun BackupConnectionScreen(
                 }
             }
             Text(
-                text = BackupFormatting.authStateDescription(auth.state),
+                text = BackupFormatting.authStateDescription(auth.state, auth.unavailableReason),
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.onSurface,
             )
             auth.accountRef?.takeIf { it.isNotBlank() }?.let { account ->
                 BackupMetaLine("Account reference: $account")
             }
-            auth.safeDetail?.takeIf { it.isNotBlank() }?.let { detail ->
-                BackupMetaLine("Detail: $detail")
+            // UNAVAILABLE renders the safe detail in its warning banner below; avoid repeating it.
+            if (auth.state != AuthFlowState.UNAVAILABLE) {
+                auth.safeDetail?.takeIf { it.isNotBlank() }?.let { detail ->
+                    BackupMetaLine("Detail: $detail")
+                }
             }
             auth.error?.takeIf { it.isNotBlank() }?.let { error ->
                 BackupErrorBanner(error)
@@ -352,21 +355,16 @@ fun BackupConnectionScreen(
 
             AuthFlowState.UNAVAILABLE -> {
                 val detail = auth.safeDetail?.takeIf { it.isNotBlank() }
-                val isUnconfiguredOrInitializing = detail == null ||
-                    detail.contains("not configured", ignoreCase = true) ||
-                    detail.contains("not initialized", ignoreCase = true) ||
-                    detail.contains("initializing", ignoreCase = true)
                 BackupBanner(
-                    text = if (isUnconfiguredOrInitializing) {
-                        "This build has no usable Telegram credentials or gateway. Connection stays unavailable and no upload can be queued until a configured integration is provided."
-                    } else {
-                        detail
-                    },
+                    text = detail ?: BackupFormatting.authStateDescription(
+                        auth.state,
+                        auth.unavailableReason,
+                    ),
                     icon = FcgIcons.Warning,
                     containerColor = colors.warningContainer,
                     contentColor = colors.onSemanticContainer,
                 )
-                if (!isUnconfiguredOrInitializing) {
+                if (BackupFormatting.authUnavailableAllowsReset(auth.unavailableReason, detail)) {
                     OutlinedButton(
                         onClick = callbacks.onCancelAuthorization,
                         enabled = !auth.submitting,

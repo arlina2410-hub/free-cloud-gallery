@@ -5,6 +5,7 @@ import com.fcg.core.security.SecretBytes
 import com.fcg.core.security.SecretStoreException
 import com.fcg.core.telegramapi.AuthFlowState
 import com.fcg.core.telegramapi.AuthStatus
+import com.fcg.core.telegramapi.AuthUnavailableReason
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,6 +145,7 @@ internal class TdlibSession(
             ?: return AuthStatus(
                 state = AuthFlowState.UNAVAILABLE,
                 safeDetail = "The Telegram session is not initialized",
+                unavailableReason = AuthUnavailableReason.NOT_INITIALIZED,
             )
         return when (state) {
             is TdApi.AuthorizationStateReady -> AuthStatus(
@@ -172,14 +174,17 @@ internal class TdlibSession(
             is TdApi.AuthorizationStateWaitRegistration -> AuthStatus(
                 state = AuthFlowState.UNAVAILABLE,
                 safeDetail = "This phone number is not registered with Telegram; FCG does not create new Telegram accounts",
+                unavailableReason = AuthUnavailableReason.ACCOUNT_NOT_REGISTERED,
             )
             is TdApi.AuthorizationStateWaitOtherDeviceConfirmation -> AuthStatus(
                 state = AuthFlowState.UNAVAILABLE,
                 safeDetail = "Telegram requested QR confirmation on another device; use phone number sign-in",
+                unavailableReason = AuthUnavailableReason.QR_CONFIRMATION_REQUIRED,
             )
             is TdApi.AuthorizationStateWaitPremiumPurchase -> AuthStatus(
                 state = AuthFlowState.UNAVAILABLE,
                 safeDetail = "Telegram requested a Premium purchase to continue sign-in; FCG does not require or initiate Telegram Premium purchases",
+                unavailableReason = AuthUnavailableReason.PREMIUM_PURCHASE_REQUIRED,
             )
             is TdApi.AuthorizationStateLoggingOut,
             is TdApi.AuthorizationStateClosing,
@@ -188,10 +193,12 @@ internal class TdlibSession(
             is TdApi.AuthorizationStateWaitTdlibParameters -> AuthStatus(
                 state = AuthFlowState.UNAVAILABLE,
                 safeDetail = "The Telegram session is initializing",
+                unavailableReason = AuthUnavailableReason.INITIALIZING,
             )
             else -> AuthStatus(
                 state = AuthFlowState.UNAVAILABLE,
                 safeDetail = "This Telegram authorization step is not supported by FCG",
+                unavailableReason = AuthUnavailableReason.UNSUPPORTED_STATE,
             )
         }
     }

@@ -538,7 +538,7 @@ private fun HelpTransparencyContent() {
         )
         HelpSection(
             title = "Telegram backup is optional",
-            body = "Telegram backup is optional and controlled by you. When no Telegram application credentials are configured in a build, the connection screen reports Telegram integration unavailable and FCG makes no network request. When configured, connection, destination selection, rules, queue and restore are explicit; FCG is not affiliated with or endorsed by Telegram. Storage available through Telegram depends on Telegram's service, your account and the chosen destination; FCG promises no total quota and never requires Telegram Premium for ordinary operation.",
+            body = "Telegram backup is optional and controlled by you. When no Telegram application credentials are configured in a build, the connection screen reports that Telegram credentials are not configured and FCG makes no network request. When configured, connection, destination selection, rules, queue and restore are explicit; FCG is not affiliated with or endorsed by Telegram. Storage available through Telegram depends on Telegram's service, your account and the chosen destination; FCG promises no total quota and never requires Telegram Premium for ordinary operation.",
         )
         HelpSection(
             title = "Separate copies, separate actions",

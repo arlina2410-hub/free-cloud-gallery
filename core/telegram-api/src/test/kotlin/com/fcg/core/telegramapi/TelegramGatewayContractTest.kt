@@ -102,10 +102,39 @@ class TelegramGatewayContractTest {
         val unconfigured = UnconfiguredTelegramGateway()
         val status = unconfigured.authStatus().getOrNull()
         assertThat(status?.state).isEqualTo(AuthFlowState.UNAVAILABLE)
+        assertThat(status?.unavailableReason).isEqualTo(AuthUnavailableReason.NOT_CONFIGURED)
+        assertThat(status?.safeDetail).contains("not configured")
         assertThat(unconfigured.beginAuthorization().errorOrNull()?.category).isEqualTo(ErrorCategory.AUTH_REQUIRED)
         assertThat(unconfigured.listDestinations().errorOrNull()?.category).isEqualTo(ErrorCategory.AUTH_REQUIRED)
         assertThat(unconfigured.uploadOriginal(uploadRequest(byteArrayOf(1, 2, 3))).errorOrNull()?.category)
             .isEqualTo(ErrorCategory.AUTH_REQUIRED)
+    }
+
+    @Test
+    fun unconfiguredGatewayReportsStructuredInvalidConfigurationReasonWithoutLeakingValues() = runTest {
+        val detail = "This build contains invalid Telegram API credentials."
+        val unconfigured = UnconfiguredTelegramGateway(
+            unavailableDetail = detail,
+            unavailableReason = AuthUnavailableReason.INVALID_CONFIGURATION,
+        )
+        val status = unconfigured.authStatus().getOrNull()
+        assertThat(status?.state).isEqualTo(AuthFlowState.UNAVAILABLE)
+        assertThat(status?.unavailableReason).isEqualTo(AuthUnavailableReason.INVALID_CONFIGURATION)
+        assertThat(status?.safeDetail).isEqualTo(detail)
+        assertThat(unconfigured.beginAuthorization().errorOrNull()?.safeDetail).isEqualTo(detail)
+    }
+
+    @Test
+    fun structuredUnavailableReasonIsOnlyAcceptedForUnavailableStatus() {
+        assertThrows(IllegalArgumentException::class.java) {
+            AuthStatus(
+                state = AuthFlowState.CONNECTED,
+                unavailableReason = AuthUnavailableReason.NOT_CONFIGURED,
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            UnconfiguredTelegramGateway(unavailableReason = AuthUnavailableReason.QR_CONFIRMATION_REQUIRED)
+        }
     }
 
     @Test

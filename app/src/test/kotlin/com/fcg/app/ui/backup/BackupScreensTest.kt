@@ -43,6 +43,7 @@ import com.fcg.core.model.WorkProvenance
 import com.fcg.core.model.WorkState
 import com.fcg.core.security.GateState
 import com.fcg.core.telegramapi.AuthFlowState
+import com.fcg.core.telegramapi.AuthUnavailableReason
 import com.google.common.truth.Truth.assertThat
 import java.io.File
 import org.junit.Rule
@@ -325,6 +326,62 @@ class BackupScreensTest {
         assertThat(calls).contains("logout")
         rule.onNodeWithText("Refresh status").performScrollTo().performClick()
         assertThat(calls).contains("refresh")
+    }
+
+    @Test
+    fun connectionScreenReportsStructuredUnavailableReasonWithoutGenericBanner() {
+        var state by mutableStateOf(
+            AuthUiState(
+                state = AuthFlowState.UNAVAILABLE,
+                unavailableReason = AuthUnavailableReason.NOT_CONFIGURED,
+                safeDetail = "This build was compiled without Telegram API credentials (FCG_TELEGRAM_API_ID and FCG_TELEGRAM_API_HASH). Telegram backup is unavailable and no network request was made.",
+            ),
+        )
+        var cancels = 0
+        rule.setContent {
+            FcgTheme(darkTheme = false) {
+                BackupConnectionScreen(
+                    auth = state,
+                    callbacks = BackupCallbacks(onCancelAuthorization = { cancels++ }),
+                    gate = unlockedGate(),
+                )
+            }
+        }
+        rule.onNodeWithText("Telegram credentials not configured").assertExists()
+        assertThat(
+            rule.onAllNodesWithText(
+                "This build was compiled without Telegram API credentials (FCG_TELEGRAM_API_ID and FCG_TELEGRAM_API_HASH). Telegram backup is unavailable and no network request was made.",
+            ).fetchSemanticsNodes(),
+        ).isNotEmpty()
+        assertThat(
+            rule.onAllNodesWithText("Telegram integration unavailable").fetchSemanticsNodes(),
+        ).isEmpty()
+        assertThat(
+            rule.onAllNodesWithText(
+                "This build has no usable Telegram credentials or gateway. Connection stays unavailable and no upload can be queued until a configured integration is provided.",
+            ).fetchSemanticsNodes(),
+        ).isEmpty()
+        rule.onNodeWithText("Reset sign-in").assertDoesNotExist()
+        assertThat(cancels).isEqualTo(0)
+
+        state = AuthUiState(
+            state = AuthFlowState.UNAVAILABLE,
+            unavailableReason = AuthUnavailableReason.INITIALIZING,
+            safeDetail = "The Telegram session is initializing",
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Telegram is initializing").assertExists()
+        rule.onNodeWithText("Reset sign-in").assertDoesNotExist()
+
+        state = AuthUiState(
+            state = AuthFlowState.UNAVAILABLE,
+            unavailableReason = AuthUnavailableReason.QR_CONFIRMATION_REQUIRED,
+            safeDetail = "Telegram requested QR confirmation on another device; use phone number sign-in",
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Telegram QR confirmation required").assertExists()
+        rule.onNodeWithText("Reset sign-in").performScrollTo().performClick()
+        assertThat(cancels).isEqualTo(1)
     }
 
     @Test

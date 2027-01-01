@@ -23,6 +23,7 @@ import com.fcg.core.model.WorkProvenance
 import com.fcg.core.model.WorkState
 import com.fcg.core.security.GateState
 import com.fcg.core.telegramapi.AuthFlowState
+import com.fcg.core.telegramapi.AuthUnavailableReason
 import com.google.common.truth.Truth.assertThat
 import java.io.File
 import java.time.ZoneOffset
@@ -390,6 +391,47 @@ class BackupUiStateTest {
             .contains("no network request")
         assertThat(BackupFormatting.authStateDescription(AuthFlowState.DISCONNECTED))
             .contains("Local Gallery continues to work offline")
+
+        for (reason in AuthUnavailableReason.entries) {
+            assertThat(BackupFormatting.authStateLabel(AuthFlowState.UNAVAILABLE, reason)).isNotEmpty()
+            assertThat(BackupFormatting.authStateDescription(AuthFlowState.UNAVAILABLE, reason)).isNotEmpty()
+            assertThat(BackupFormatting.authStateDescription(AuthFlowState.UNAVAILABLE, reason))
+                .doesNotContain("null")
+        }
+        assertThat(BackupFormatting.authStateLabel(AuthFlowState.UNAVAILABLE, AuthUnavailableReason.NOT_CONFIGURED))
+            .isEqualTo("Telegram credentials not configured")
+        assertThat(BackupFormatting.authStateDescription(AuthFlowState.UNAVAILABLE, AuthUnavailableReason.NOT_CONFIGURED))
+            .contains("compiled without Telegram API credentials")
+        assertThat(BackupFormatting.authStateDescription(AuthFlowState.UNAVAILABLE, AuthUnavailableReason.NOT_CONFIGURED))
+            .contains("no network request")
+        assertThat(BackupFormatting.authStateLabel(AuthFlowState.UNAVAILABLE, AuthUnavailableReason.INVALID_CONFIGURATION))
+            .isEqualTo("Telegram configuration invalid")
+        assertThat(BackupFormatting.authStateDescription(AuthFlowState.UNAVAILABLE, AuthUnavailableReason.INVALID_CONFIGURATION))
+            .contains("credentials compiled into this build are invalid")
+        assertThat(BackupFormatting.authStateDescription(AuthFlowState.UNAVAILABLE, AuthUnavailableReason.INVALID_CONFIGURATION))
+            .contains("no network request")
+        assertThat(BackupFormatting.authStateDescription(AuthFlowState.UNAVAILABLE, AuthUnavailableReason.ACCOUNT_NOT_REGISTERED))
+            .contains("does not create Telegram accounts")
+        assertThat(BackupFormatting.authStateDescription(AuthFlowState.UNAVAILABLE, AuthUnavailableReason.PREMIUM_PURCHASE_REQUIRED))
+            .contains("does not require or initiate Telegram Premium")
+        for (reason in listOf(
+            AuthUnavailableReason.NOT_CONFIGURED,
+            AuthUnavailableReason.INVALID_CONFIGURATION,
+            AuthUnavailableReason.NOT_INITIALIZED,
+            AuthUnavailableReason.INITIALIZING,
+        )) {
+            assertThat(BackupFormatting.authUnavailableAllowsReset(reason, "detail")).isFalse()
+        }
+        for (reason in listOf(
+            AuthUnavailableReason.ACCOUNT_NOT_REGISTERED,
+            AuthUnavailableReason.QR_CONFIRMATION_REQUIRED,
+            AuthUnavailableReason.PREMIUM_PURCHASE_REQUIRED,
+            AuthUnavailableReason.UNSUPPORTED_STATE,
+        )) {
+            assertThat(BackupFormatting.authUnavailableAllowsReset(reason, "detail")).isTrue()
+        }
+        assertThat(BackupFormatting.authUnavailableAllowsReset(null, null)).isFalse()
+        assertThat(BackupFormatting.authUnavailableAllowsReset(null, "Legacy detail")).isTrue()
 
         val locked = BackupAuthUiState(gateState = GateState.LOCKED)
         assertThat(BackupFormatting.gateMessage(locked)).contains("device screen lock")

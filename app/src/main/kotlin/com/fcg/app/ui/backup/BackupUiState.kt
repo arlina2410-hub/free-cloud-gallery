@@ -22,6 +22,7 @@ import com.fcg.core.model.WorkOperation
 import com.fcg.core.model.WorkState
 import com.fcg.core.model.WorkStateMachine
 import com.fcg.core.telegramapi.AuthFlowState
+import com.fcg.core.telegramapi.AuthUnavailableReason
 import java.util.Locale
 
 /** Top-level sections inside the Backup tab. Only [GALLERY] and [RECOVERY] show confirmed/remote data. */
@@ -48,6 +49,7 @@ data class AuthUiState(
     val state: AuthFlowState = AuthFlowState.DISCONNECTED,
     val accountRef: String? = null,
     val safeDetail: String? = null,
+    val unavailableReason: AuthUnavailableReason? = null,
     val refreshing: Boolean = false,
     val submitting: Boolean = false,
     val error: String? = null,

@@ -14,7 +14,9 @@ import com.fcg.core.work.QueuePumpWorkerFactory
 import okio.Path.Companion.toOkioPath
 
 class FcgApplication : Application(), Configuration.Provider, SingletonImageLoader.Factory {
-    private val containerDelegate = lazy { AppContainer(this) { currentActivity } }
+    private val containerDelegate = lazy {
+        AppContainer(this, activityProvider = { currentActivity })
+    }
 
     val container: AppContainer by containerDelegate
 

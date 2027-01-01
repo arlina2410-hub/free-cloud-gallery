@@ -20,9 +20,11 @@ import com.fcg.core.security.AuthAttemptResult
 import com.fcg.core.security.GateState
 import com.fcg.core.telegramapi.AuthFlowState
 import com.fcg.core.telegramapi.AuthStatus
+import com.fcg.core.telegramapi.AuthUnavailableReason
 import com.fcg.core.telegramapi.GatewayError
 import com.fcg.core.telegramapi.GatewayResult
 import com.fcg.core.telegramapi.TelegramGateway
+import com.fcg.core.telegramapi.UnconfiguredTelegramGateway
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -1168,6 +1170,35 @@ class BackupViewModelTest {
         assertThat(vm.state.value.confirmedBackups).isEmpty()
         assertThat(vm.state.value.destinations).isEmpty()
         assertThat(vm.state.value.rules).isEmpty()
+    }
+
+    @Test
+    fun unconfiguredGatewayReasonPropagatesToAuthUiStateAndIsScrubbedOnLock() = runBlocking {
+        val f = fixture(initiallyConnected = false)
+        val detail = "This build was compiled without Telegram API credentials (FCG_TELEGRAM_API_ID and FCG_TELEGRAM_API_HASH). Telegram backup is unavailable and no network request was made."
+        val vm = f.createViewModel(
+            UnconfiguredTelegramGateway(
+                unavailableDetail = detail,
+                unavailableReason = AuthUnavailableReason.NOT_CONFIGURED,
+            ),
+        )
+        unlock(vm)
+        vm.refreshAuthStatus()
+        awaitState(vm) { vm.state.value.auth.state == AuthFlowState.UNAVAILABLE }
+        val auth = vm.state.value.auth
+        assertThat(auth.unavailableReason).isEqualTo(AuthUnavailableReason.NOT_CONFIGURED)
+        assertThat(auth.safeDetail).isEqualTo(detail)
+        assertThat(auth.error).isNull()
+        assertThat(auth.refreshing).isFalse()
+        assertThat(auth.submitting).isFalse()
+
+        vm.lockBackupGallery()
+        awaitState(vm) {
+            vm.state.value.gate.gateState == GateState.LOCKED &&
+                vm.state.value.auth.state == AuthFlowState.DISCONNECTED
+        }
+        assertThat(vm.state.value.auth.unavailableReason).isNull()
+        assertThat(vm.state.value.auth.safeDetail).isNull()
     }
 
     @Test

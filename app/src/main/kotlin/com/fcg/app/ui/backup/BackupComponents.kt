@@ -49,6 +49,7 @@ import com.fcg.core.model.MediaCategory
 import com.fcg.core.model.NetworkPolicy
 import com.fcg.core.security.GateState
 import com.fcg.core.telegramapi.AuthFlowState
+import com.fcg.core.telegramapi.AuthUnavailableReason
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -132,7 +133,10 @@ object BackupFormatting {
         IntegrityLevel.SHA256_VERIFIED -> "SHA-256 verified"
     }
 
-    fun authStateLabel(state: AuthFlowState): String = when (state) {
+    fun authStateLabel(
+        state: AuthFlowState,
+        unavailableReason: AuthUnavailableReason? = null,
+    ): String = when (state) {
         AuthFlowState.DISCONNECTED -> "Not connected"
         AuthFlowState.WAITING_PHONE_NUMBER -> "Waiting for phone number"
         AuthFlowState.WAITING_EMAIL_ADDRESS -> "Waiting for email address"
@@ -143,10 +147,22 @@ object BackupFormatting {
         AuthFlowState.SESSION_EXPIRED -> "Session expired"
         AuthFlowState.SESSION_REVOKED -> "Session revoked"
         AuthFlowState.CANCELLED -> "Authorization cancelled"
-        AuthFlowState.UNAVAILABLE -> "Telegram integration unavailable"
+        AuthFlowState.UNAVAILABLE -> when (unavailableReason) {
+            AuthUnavailableReason.NOT_CONFIGURED -> "Telegram credentials not configured"
+            AuthUnavailableReason.INVALID_CONFIGURATION -> "Telegram configuration invalid"
+            AuthUnavailableReason.NOT_INITIALIZED -> "Telegram session not initialized"
+            AuthUnavailableReason.INITIALIZING -> "Telegram is initializing"
+            AuthUnavailableReason.ACCOUNT_NOT_REGISTERED -> "Telegram account not registered"
+            AuthUnavailableReason.QR_CONFIRMATION_REQUIRED -> "Telegram QR confirmation required"
+            AuthUnavailableReason.PREMIUM_PURCHASE_REQUIRED -> "Telegram Premium requested"
+            AuthUnavailableReason.UNSUPPORTED_STATE, null -> "Telegram integration unavailable"
+        }
     }
 
-    fun authStateDescription(state: AuthFlowState): String = when (state) {
+    fun authStateDescription(
+        state: AuthFlowState,
+        unavailableReason: AuthUnavailableReason? = null,
+    ): String = when (state) {
         AuthFlowState.DISCONNECTED ->
             "No Telegram account is connected. Local Gallery continues to work offline."
         AuthFlowState.WAITING_PHONE_NUMBER ->
@@ -167,8 +183,50 @@ object BackupFormatting {
             "The Telegram session was revoked. Reconnect to continue; existing remote backups were not deleted."
         AuthFlowState.CANCELLED ->
             "Authorization was cancelled. Nothing was connected or uploaded."
-        AuthFlowState.UNAVAILABLE ->
-            "No live Telegram integration is configured or available in this build. FCG performs no network request."
+        AuthFlowState.UNAVAILABLE -> when (unavailableReason) {
+            AuthUnavailableReason.NOT_CONFIGURED ->
+                "This build was compiled without Telegram API credentials. Telegram backup is unavailable and FCG made no network request."
+            AuthUnavailableReason.INVALID_CONFIGURATION ->
+                "The Telegram API credentials compiled into this build are invalid. Telegram backup is unavailable and FCG made no network request."
+            AuthUnavailableReason.NOT_INITIALIZED ->
+                "The Telegram session has not been initialized yet. Refresh status to try again."
+            AuthUnavailableReason.INITIALIZING ->
+                "The Telegram client is still initializing. Wait a moment and refresh status."
+            AuthUnavailableReason.ACCOUNT_NOT_REGISTERED ->
+                "This phone number is not registered with Telegram. FCG does not create Telegram accounts."
+            AuthUnavailableReason.QR_CONFIRMATION_REQUIRED ->
+                "Telegram requires QR confirmation on another device, which FCG does not support here. Use phone number sign-in instead."
+            AuthUnavailableReason.PREMIUM_PURCHASE_REQUIRED ->
+                "Telegram requested a Premium purchase to continue sign-in. FCG does not require or initiate Telegram Premium purchases."
+            AuthUnavailableReason.UNSUPPORTED_STATE ->
+                "This Telegram authorization step is not supported by FCG."
+            null ->
+                "No live Telegram integration is configured or available in this build. FCG performs no network request."
+        }
+    }
+
+    /**
+     * A reset only makes sense for a configured TDLib session that stopped at an unsupported or
+     * limited authorization step. Builds without credentials and clients still initializing have
+     * no local Telegram session to reset.
+     */
+    fun authUnavailableAllowsReset(
+        unavailableReason: AuthUnavailableReason?,
+        safeDetail: String?,
+    ): Boolean = when (unavailableReason) {
+        AuthUnavailableReason.NOT_CONFIGURED,
+        AuthUnavailableReason.INVALID_CONFIGURATION,
+        AuthUnavailableReason.NOT_INITIALIZED,
+        AuthUnavailableReason.INITIALIZING,
+        -> false
+        AuthUnavailableReason.ACCOUNT_NOT_REGISTERED,
+        AuthUnavailableReason.QR_CONFIRMATION_REQUIRED,
+        AuthUnavailableReason.PREMIUM_PURCHASE_REQUIRED,
+        AuthUnavailableReason.UNSUPPORTED_STATE,
+        -> true
+        // Legacy gateways without a structured reason can only be judged by whether they gave a
+        // concrete detail; a blank status has no established session to reset.
+        null -> !safeDetail.isNullOrBlank()
     }
 
     fun authStateIcon(state: AuthFlowState): ImageVector = when (state) {
