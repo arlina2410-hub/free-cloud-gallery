@@ -1,6 +1,8 @@
 package com.fcg.core.telegramtdlib
 
 import com.fcg.core.model.ErrorCategory
+import com.fcg.core.security.Redactor
+import com.fcg.core.security.SecretStoreException
 import com.fcg.core.telegramapi.GatewayError
 import org.drinkless.tdlib.TdApi
 
@@ -58,7 +60,7 @@ internal object TdlibErrors {
         )
         is TdlibConfigurationException -> GatewayError(
             category = ErrorCategory.AUTH_REQUIRED,
-            safeDetail = "Secure Telegram session storage is unavailable",
+            safeDetail = storageFailureDetail(throwable),
         )
         is TdlibUnavailableException -> GatewayError(
             category = ErrorCategory.AUTH_REQUIRED,
@@ -146,5 +148,35 @@ internal object TdlibErrors {
         return error.category == ErrorCategory.AUTH_REQUIRED ||
             error.category == ErrorCategory.SESSION_EXPIRED ||
             error.category == ErrorCategory.SESSION_REVOKED
+    }
+
+    /**
+     * Builds a safe storage diagnostic from FCG's controlled operation message plus the redacted
+     * root exception class/message. TDLib raw messages and secret values are never included.
+     */
+    private fun storageFailureDetail(error: TdlibConfigurationException): String {
+        val secretStoreError = generateSequence<Throwable>(error.cause) { it.cause }
+            .filterIsInstance<SecretStoreException>()
+            .firstOrNull()
+        val underlying = secretStoreError?.safeDiagnostic()
+            ?: error.cause?.let(::redactedCauseDetail)
+        val parts = LinkedHashSet<String>()
+        error.message?.trim()?.takeIf { it.isNotEmpty() }?.let(parts::add)
+        underlying?.trim()?.takeIf { it.isNotEmpty() }?.let(parts::add)
+        val base = "Secure Telegram session storage is unavailable"
+        return if (parts.isEmpty()) base else "$base: ${parts.joinToString(" — ")}"
+    }
+
+    private fun redactedCauseDetail(throwable: Throwable): String {
+        var current = throwable
+        val seen = HashSet<Throwable>()
+        while (seen.add(current)) {
+            val next = current.cause ?: break
+            if (next === current) break
+            current = next
+        }
+        val className = current.javaClass.simpleName.ifBlank { current.javaClass.name }
+        val message = current.message?.trim()?.takeIf { it.isNotEmpty() }?.let(Redactor::redact)
+        return if (message != null) "$className: $message" else className
     }
 }

@@ -1,11 +1,14 @@
 package com.fcg.core.telegramtdlib
 
 import com.fcg.core.model.ErrorCategory
+import com.fcg.core.security.SecretStoreException
+import com.fcg.core.security.SecretStoreFailure
 import org.drinkless.tdlib.TdApi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.InvalidAlgorithmParameterException
 
 class TdlibErrorsTest {
     @Test
@@ -80,5 +83,47 @@ class TdlibErrorsTest {
         assertTrue(TdlibErrors.isNotFound(TdlibRequestException(404, "Not Found")))
         assertTrue(TdlibErrors.isNotFound(TdlibRequestException(400, "Message not found")))
         assertFalse(TdlibErrors.isNotFound(TdlibRequestException(500, "Internal")))
+    }
+
+    @Test
+    fun `configuration failures report redacted storage diagnostics`() {
+        val storageFailure = SecretStoreException(
+            SecretStoreFailure.ENCRYPTION_FAILED,
+            "Secret encryption failed",
+            InvalidAlgorithmParameterException(
+                "Caller-provided IV not permitted when encrypting; token=synthetic-token at /data/user/0/com.fcg.app/files/secure",
+            ),
+        )
+        val error = TdlibErrors.toGatewayError(
+            TdlibConfigurationException("Secure Telegram session key is unavailable", storageFailure),
+        )
+        assertEquals(ErrorCategory.AUTH_REQUIRED, error.category)
+        val detail = error.safeDetail.orEmpty()
+        assertTrue(detail.contains("Secure Telegram session storage is unavailable"))
+        assertTrue(detail.contains("Secure Telegram session key is unavailable"))
+        assertTrue(detail.contains("Secret encryption failed"))
+        assertTrue(detail.contains("InvalidAlgorithmParameterException"))
+        assertFalse(detail.contains("synthetic-token"))
+        assertFalse(detail.contains("/data/user/0"))
+
+        val noCause = TdlibErrors.toGatewayError(
+            TdlibConfigurationException("Stored Telegram session key has an invalid length"),
+        )
+        assertEquals(ErrorCategory.AUTH_REQUIRED, noCause.category)
+        assertEquals(
+            "Secure Telegram session storage is unavailable: Stored Telegram session key has an invalid length",
+            noCause.safeDetail,
+        )
+
+        val genericCause = TdlibErrors.toGatewayError(
+            TdlibConfigurationException(
+                "Secure Telegram session key is unavailable",
+                IllegalStateException("storage failed password=synthetic-password at /data/user/0/private"),
+            ),
+        )
+        val genericDetail = genericCause.safeDetail.orEmpty()
+        assertTrue(genericDetail.contains("IllegalStateException"))
+        assertFalse(genericDetail.contains("synthetic-password"))
+        assertFalse(genericDetail.contains("/data/user/0"))
     }
 }
