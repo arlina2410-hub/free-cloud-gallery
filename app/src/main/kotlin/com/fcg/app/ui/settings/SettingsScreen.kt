@@ -52,6 +52,7 @@ import com.fcg.app.platform.UiPreferencesState
 import com.fcg.app.ui.designsystem.FcgDimens
 import com.fcg.app.ui.designsystem.FcgIcons
 import com.fcg.app.ui.designsystem.FcgTheme
+import androidx.compose.ui.platform.LocalContext
 import com.fcg.app.ui.backup.BackupFormatting
 import com.fcg.app.ui.backup.BackupRoute
 import com.fcg.core.data.CacheUsage
@@ -140,7 +141,7 @@ private fun SettingsScaffold(
                             onClick = onBack,
                             modifier = Modifier.size(FcgDimens.touchTarget),
                         ) {
-                            Icon(FcgIcons.Back, contentDescription = "Back to Settings")
+                            Icon(FcgIcons.ArrowBack, contentDescription = "Back to Settings")
                         }
                     }
                     Text(
@@ -194,7 +195,7 @@ private fun SettingsHubContent(
             modifier = Modifier.semantics { heading() },
         )
         SettingsLinkRow(
-            icon = FcgIcons.Display,
+            icon = FcgIcons.Tune,
             title = "Display & accessibility",
             subtitle = "Theme, grid density, reduced motion",
             onClick = { onOpenPage(SettingsPage.DISPLAY) },
@@ -211,7 +212,7 @@ private fun SettingsHubContent(
             horizontalArrangement = Arrangement.spacedBy(FcgDimens.xs),
         ) {
             Icon(
-                imageVector = FcgIcons.CloudBackup,
+                imageVector = FcgIcons.CloudUpload,
                 contentDescription = null,
                 tint = colors.backup,
                 modifier = Modifier.size(FcgDimens.iconSize),
@@ -247,13 +248,13 @@ private fun SettingsHubContent(
             onClick = { onOpenBackupRoute(BackupRoute.RULES) },
         )
         SettingsLinkRow(
-            icon = FcgIcons.Timeline,
+            icon = FcgIcons.Schedule,
             title = "Queue & status",
             subtitle = "Pause, resume, retry, cancel and truthful work states",
             onClick = { onOpenBackupRoute(BackupRoute.QUEUE) },
         )
         SettingsLinkRow(
-            icon = FcgIcons.CloudBackup,
+            icon = FcgIcons.CloudUpload,
             title = "Backup Gallery",
             subtitle = "Device-lock protected confirmed remote items, details and restore",
             onClick = { onOpenBackupRoute(BackupRoute.GALLERY) },

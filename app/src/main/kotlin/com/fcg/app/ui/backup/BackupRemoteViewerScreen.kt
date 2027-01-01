@@ -153,7 +153,7 @@ fun BackupRemoteViewerScreen(
                             MediaCategory.FILE -> {
                                 BackupBanner(
                                     text = "This original is a general file. FCG cached it after your explicit request and can show its metadata here. Opening arbitrary file types is outside this viewer.",
-                                    icon = FcgIcons.File,
+                                    icon = FcgIcons.Description,
                                 )
                             }
                         }
@@ -354,7 +354,7 @@ private fun RemoteVideoContent(
                 modifier = Modifier.heightIn(min = FcgDimens.touchTarget),
             ) {
                 Icon(
-                    imageVector = if (playing) FcgIcons.Pause else FcgIcons.Play,
+                    imageVector = if (playing) FcgIcons.PauseFill else FcgIcons.PlayArrowFill,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )

@@ -244,7 +244,7 @@ private fun RuleCard(
             horizontalArrangement = Arrangement.spacedBy(FcgDimens.xs),
         ) {
             Icon(
-                imageVector = if (rule.enabled) FcgIcons.Check else FcgIcons.CloudBackup,
+                imageVector = if (rule.enabled) FcgIcons.Check else FcgIcons.CloudOff,
                 contentDescription = null,
                 tint = if (rule.enabled) colors.success else colors.onSurfaceMuted,
                 modifier = Modifier.size(FcgDimens.iconSize),

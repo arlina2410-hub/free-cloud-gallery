@@ -36,7 +36,6 @@ class FcgAppShellTest {
                     ),
                     callbacks = GalleryCallbacks(),
                     preferences = UiPreferencesState(),
-                    compactDensity = false,
                     onSetTheme = {},
                     onSetGridDensity = {},
                     onSetReducedMotion = {},

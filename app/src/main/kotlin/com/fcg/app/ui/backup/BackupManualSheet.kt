@@ -80,7 +80,7 @@ fun ManualBackupSheet(
                 horizontalArrangement = Arrangement.spacedBy(FcgDimens.xs),
             ) {
                 Icon(
-                    imageVector = FcgIcons.CloudBackup,
+                    imageVector = FcgIcons.CloudUpload,
                     contentDescription = null,
                     tint = colors.backup,
                     modifier = Modifier.size(FcgDimens.iconSize),

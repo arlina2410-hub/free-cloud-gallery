@@ -81,11 +81,14 @@ fun relationColors(relation: LocalBackupRelation): Pair<Color, Color> {
 }
 
 @Composable
-fun relationIcon(relation: LocalBackupRelation): ImageVector = when (relation) {
-    LocalBackupRelation.NOT_BACKED_UP -> FcgIcons.CloudBackup
-    LocalBackupRelation.BACKED_UP -> FcgIcons.Check
-    LocalBackupRelation.LOCAL_CHANGED -> FcgIcons.Warning
-    LocalBackupRelation.REMOTE_UNAVAILABLE -> FcgIcons.Unavailable
+fun relationIcon(relation: LocalBackupRelation): ImageVector {
+    val context = LocalContext.current
+    return when (relation) {
+        LocalBackupRelation.NOT_BACKED_UP -> FcgIcons.CloudUpload
+        LocalBackupRelation.BACKED_UP -> FcgIcons.Check
+        LocalBackupRelation.LOCAL_CHANGED -> FcgIcons.Warning
+        LocalBackupRelation.REMOTE_UNAVAILABLE -> FcgIcons.Image
+    }
 }
 
 /** Icon + text badge; state never relies on color alone. */
@@ -232,17 +235,17 @@ fun MediaTile(
     ) {
         when {
             !usable -> ThumbnailPlaceholder(
-                icon = if (permissionDenied) FcgIcons.Lock else FcgIcons.Unavailable,
+                icon = if (permissionDenied) FcgIcons.Lock else FcgIcons.Image,
                 label = if (permissionDenied) "Access off" else "Unavailable",
             )
             item.category == MediaCategory.FILE -> ThumbnailPlaceholder(
-                icon = FcgIcons.File,
+                icon = FcgIcons.Description,
                 label = "File",
             )
             else -> {
                 val uri = item.contentUri
                 if (uri.isNullOrBlank()) {
-                    ThumbnailPlaceholder(icon = FcgIcons.Unavailable, label = "Unavailable")
+                    ThumbnailPlaceholder(icon = FcgIcons.Image, label = "Unavailable")
                 } else {
                     val context = LocalContext.current
                     val request = remember(uri) {
@@ -255,12 +258,12 @@ fun MediaTile(
                         modifier = Modifier.fillMaxSize(),
                         loading = {
                             ThumbnailPlaceholder(
-                                icon = if (item.category == MediaCategory.VIDEO) FcgIcons.Video else FcgIcons.Photo,
+                                icon = if (item.category == MediaCategory.VIDEO) FcgIcons.Movie else FcgIcons.Image,
                                 label = null,
                             )
                         },
                         error = {
-                            ThumbnailPlaceholder(icon = FcgIcons.Unavailable, label = "Unavailable")
+                            ThumbnailPlaceholder(icon = FcgIcons.Image, label = "Unavailable")
                         },
                     )
                     if (item.category == MediaCategory.VIDEO) {
@@ -272,7 +275,7 @@ fun MediaTile(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = FcgIcons.Play,
+                                imageVector = FcgIcons.PlayArrowFill,
                                 contentDescription = null,
                                 tint = colors.onSurface,
                                 modifier = Modifier.size(18.dp),
@@ -399,12 +402,14 @@ fun TimelineGrid(
     onLoadNextPage: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = FcgTheme.colors
     val rows = remember(entries, sort) { GalleryDateGrouping.rows(entries, sort) }
     val gridState = rememberLazyGridState()
-    val nearEnd by remember(rows.size) {
+    val nearEnd by remember(rows.size, columns) {
         derivedStateOf {
             val last = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            last >= rows.size - 6
+            // D-08: auto-load when the last visible item is within ~3 screens of the end.
+            last >= rows.size - (3 * columns).coerceAtLeast(6)
         }
     }
     LaunchedEffect(nearEnd, hasMore, isLoadingMore, rows.size) {
@@ -414,12 +419,8 @@ fun TimelineGrid(
         columns = GridCells.Fixed(columns),
         state = gridState,
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = FcgDimens.screenPaddingCompact,
-            end = FcgDimens.screenPaddingCompact,
-            top = FcgDimens.xs,
-            bottom = FcgDimens.lg,
-        ),
+        // P2.4 §5.3: photo wall is edge-to-edge — 0 outer padding, 2 dp gutters.
+        contentPadding = PaddingValues(0.dp),
         horizontalArrangement = Arrangement.spacedBy(gutter),
         verticalArrangement = Arrangement.spacedBy(gutter),
     ) {
@@ -446,24 +447,28 @@ fun TimelineGrid(
             }
         }
         if (isLoadingMore) {
-            item(key = "footer:loading", span = { GridItemSpan(maxLineSpan) }) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(FcgDimens.md).heightIn(min = 48.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
+            // D-08 / §9.1: seamless paging — 1 row of real placeholder tiles, no visible control.
+            items(
+                count = columns,
+                key = { i -> "footer:placeholder:$i" },
+                contentType = { "placeholder" },
+                span = { GridItemSpan(1) },
+            ) { index ->
+                val isLastRowOdd = (rows.size + index) % 2 == 0
+                Box(
+                    modifier = Modifier
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(FcgDimens.thumbnailRadius))
+                        .background(colors.surfaceContainer),
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(FcgDimens.xs))
-                    Text("Loading more…", style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-        } else if (hasMore) {
-            item(key = "footer:more", span = { GridItemSpan(maxLineSpan) }) {
-                Box(Modifier.fillMaxWidth().padding(FcgDimens.xs), contentAlignment = Alignment.Center) {
-                    TextButton(
-                        onClick = onLoadNextPage,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) { Text("Load more") }
+                    if (isLastRowOdd) {
+                        Icon(
+                            imageVector = FcgIcons.Image,
+                            contentDescription = null,
+                            tint = colors.onSurfaceVariant.copy(alpha = 0.35f),
+                            modifier = Modifier.align(Alignment.Center).size(24.dp),
+                        )
+                    }
                 }
             }
         }
@@ -620,7 +625,7 @@ fun GalleryPlaceholderPanel(
     val copy: PanelCopy? = when (placeholder) {
         GalleryPlaceholder.None -> null
         GalleryPlaceholder.Loading -> PanelCopy(
-            icon = FcgIcons.Gallery,
+            icon = FcgIcons.PhotoLibrary,
             title = "Loading local media…",
             body = "Reading media already on this device. Nothing is uploaded.",
             primaryLabel = null,
@@ -648,7 +653,7 @@ fun GalleryPlaceholderPanel(
                 tertiaryAction = onRefresh,
             )
             else -> PanelCopy(
-                icon = FcgIcons.Photo,
+                icon = FcgIcons.Image,
                 title = "See your photos and videos",
                 body = "Allow FCG to read photos and videos on this device. The Local Gallery works offline, and nothing is uploaded or backed up until you explicitly set up backup.",
                 primaryLabel = "Allow access",
@@ -660,7 +665,7 @@ fun GalleryPlaceholderPanel(
             )
         }
         GalleryPlaceholder.PartialEmpty -> PanelCopy(
-            icon = FcgIcons.Photo,
+            icon = FcgIcons.Image,
             title = "No items in your selected access",
             body = "You allowed access to selected photos and videos only. Choose more in Android's permission settings to show them here. Items you didn't select are not marked as missing.",
             primaryLabel = "Manage selection",
@@ -671,7 +676,7 @@ fun GalleryPlaceholderPanel(
             tertiaryAction = onRefresh,
         )
         GalleryPlaceholder.EmptyFull -> PanelCopy(
-            icon = FcgIcons.Gallery,
+            icon = FcgIcons.PhotoLibrary,
             title = "No photos or videos found",
             body = "Photos and videos shown in Android's gallery will appear here. Nothing on this device has been indexed yet.",
             primaryLabel = "Refresh",
@@ -680,7 +685,7 @@ fun GalleryPlaceholderPanel(
             secondaryAction = null,
         )
         GalleryPlaceholder.FilteredEmpty -> PanelCopy(
-            icon = FcgIcons.Filter,
+            icon = FcgIcons.FilterList,
             title = "No items match these filters",
             body = "Try a different search, folder, category or date filter.",
             primaryLabel = "Clear filters",
@@ -689,7 +694,7 @@ fun GalleryPlaceholderPanel(
             secondaryAction = null,
         )
         GalleryPlaceholder.HiddenEmpty -> PanelCopy(
-            icon = FcgIcons.EyeOff,
+            icon = FcgIcons.VisibilityOff,
             title = "No hidden items",
             body = "Items you hide are listed here. Hiding does not delete local files or any Telegram backup.",
             primaryLabel = "Back to gallery",

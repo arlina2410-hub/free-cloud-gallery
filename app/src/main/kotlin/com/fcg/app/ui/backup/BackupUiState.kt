@@ -1,6 +1,8 @@
 package com.fcg.app.ui.backup
 
 import com.fcg.app.platform.BackupAuthUiState
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.vector.ImageVector
 import com.fcg.app.ui.designsystem.FcgIcons
 import com.fcg.core.data.CacheEntryState
 import com.fcg.core.data.CacheUsage
@@ -26,13 +28,24 @@ import com.fcg.core.telegramapi.AuthUnavailableReason
 import java.util.Locale
 
 /** Top-level sections inside the Backup tab. Only [GALLERY] and [RECOVERY] show confirmed/remote data. */
-enum class BackupSection(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
-    GALLERY("Backup Gallery", FcgIcons.CloudBackup),
-    QUEUE("Queue", FcgIcons.Timeline),
-    RULES("Rules", FcgIcons.Check),
-    DESTINATIONS("Destinations", FcgIcons.Folder),
-    CONNECTION("Connection", FcgIcons.Lock),
-    RECOVERY("Recovery", FcgIcons.Refresh),
+enum class BackupSection(val label: String, val iconName: String) {
+    GALLERY("Backup Gallery", "cloud_upload"),
+    QUEUE("Queue", "schedule"),
+    RULES("Rules", "checklist"),
+    DESTINATIONS("Destinations", "folder"),
+    CONNECTION("Connection", "lock"),
+    RECOVERY("Recovery", "refresh");
+
+    @Composable
+    fun icon(): ImageVector = when (iconName) {
+        "cloud_upload" -> FcgIcons.CloudUpload
+        "schedule" -> FcgIcons.Schedule
+        "checklist" -> FcgIcons.Checklist
+        "folder" -> FcgIcons.Folder
+        "lock" -> FcgIcons.Lock
+        "refresh" -> FcgIcons.Refresh
+        else -> FcgIcons.CloudUpload
+    }
 }
 
 /** Routes used by Settings links to open an existing real control in the Backup tab. */

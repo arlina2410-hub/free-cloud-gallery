@@ -35,6 +35,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
 import com.fcg.app.ui.designsystem.FcgDimens
 import com.fcg.app.ui.designsystem.FcgIcons
 import com.fcg.app.ui.designsystem.FcgTheme
@@ -74,7 +75,7 @@ fun OnboardingScreen(onContinueWithLocalGallery: () -> Unit) {
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = FcgIcons.Gallery,
+                            imageVector = FcgIcons.PhotoLibrary,
                             contentDescription = null,
                             tint = colors.onPrimaryContainer,
                             modifier = Modifier.size(FcgDimens.iconSize),
@@ -109,17 +110,17 @@ fun OnboardingScreen(onContinueWithLocalGallery: () -> Unit) {
                         color = colors.onSurfaceMuted,
                     )
                     InfoRow(
-                        icon = FcgIcons.Gallery,
+                        icon = FcgIcons.PhotoLibrary,
                         title = "Local Gallery stays local",
                         body = "Your media stays in Android's media storage. FCG reads it only to show it here and never uploads anything by itself.",
                     )
                     InfoRow(
-                        icon = FcgIcons.CloudBackup,
+                        icon = FcgIcons.CloudUpload,
                         title = "Telegram backup is optional",
                         body = "Nothing is backed up when you install FCG or allow access. A separate, explicit setup is required before any upload.",
                     )
                     InfoRow(
-                        icon = FcgIcons.EyeOff,
+                        icon = FcgIcons.VisibilityOff,
                         title = "Hiding and deleting are separate",
                         body = "Hiding only removes an item from this view. Deleting a local copy never deletes a Telegram backup, and the reverse is also true.",
                     )
@@ -142,7 +143,7 @@ fun OnboardingScreen(onContinueWithLocalGallery: () -> Unit) {
                         color = colors.onSurfaceMuted,
                     )
                     InfoRow(
-                        icon = FcgIcons.Photo,
+                        icon = FcgIcons.Image,
                         title = "Photos and videos",
                         body = "FCG asks for read access to show your local library. It does not modify or upload files when you grant access.",
                     )

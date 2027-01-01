@@ -67,6 +67,7 @@ import com.fcg.app.platform.PermissionUiStatus
 import com.fcg.app.ui.designsystem.FcgDimens
 import com.fcg.app.ui.designsystem.FcgIcons
 import com.fcg.app.ui.designsystem.FcgTheme
+import androidx.compose.ui.platform.LocalContext
 import com.fcg.core.model.LocalAccessState
 import com.fcg.core.model.LocalBackupRelation
 import com.fcg.core.model.LocalMediaItem
@@ -79,7 +80,7 @@ import java.util.Locale
 fun LocalGalleryScreen(
     state: GalleryUiState,
     callbacks: GalleryCallbacks,
-    compactDensity: Boolean = false,
+    gridLevel: com.fcg.app.platform.GridDensity = com.fcg.app.platform.GridDensity.AUTO,
     modifier: Modifier = Modifier,
 ) {
     val colors = FcgTheme.colors
@@ -91,7 +92,7 @@ fun LocalGalleryScreen(
         val widthDp = maxWidth.value.toInt()
         val expanded = GalleryLayout.isExpandedWidth(widthDp)
         val horizontal = if (expanded) FcgDimens.screenPaddingExpanded else FcgDimens.screenPaddingCompact
-        val columns = GalleryLayout.columnsFor(widthDp, compactDensity)
+        val columns = GalleryLayout.columnsFor(widthDp, gridLevel)
         val gutter = if (expanded) FcgDimens.gridGutterExpanded else FcgDimens.gridGutterCompact
         val showSearchRow = !state.selectionMode &&
             state.viewMode == GalleryViewMode.TIMELINE &&
@@ -319,14 +320,14 @@ private fun GalleryTopBar(
                     onClick = onToggleSearch,
                 )
                 TopBarIconButton(
-                    icon = FcgIcons.Filter,
+                    icon = FcgIcons.FilterList,
                     description = "Filter and sort",
                     onClick = onOpenFilter,
                 )
             }
             Box {
                 TopBarIconButton(
-                    icon = FcgIcons.More,
+                    icon = FcgIcons.MoreVert,
                     description = "More options",
                     onClick = { onMenuOpenChange(true) },
                 )
@@ -337,7 +338,7 @@ private fun GalleryTopBar(
                 ) {
                     DropdownMenuItem(
                         text = { Text("Select items") },
-                        leadingIcon = { Icon(FcgIcons.Select, contentDescription = null) },
+                        leadingIcon = { Icon(FcgIcons.Checklist, contentDescription = null) },
                         enabled = !state.isDeniedStatus,
                         onClick = {
                             onMenuOpenChange(false)
@@ -347,7 +348,7 @@ private fun GalleryTopBar(
                     if (!state.isHiddenMode) {
                         DropdownMenuItem(
                             text = { Text("Hidden items") },
-                            leadingIcon = { Icon(FcgIcons.EyeOff, contentDescription = null) },
+                            leadingIcon = { Icon(FcgIcons.VisibilityOff, contentDescription = null) },
                             onClick = {
                                 onMenuOpenChange(false)
                                 callbacks.onEnterHiddenMode()
@@ -463,14 +464,14 @@ private fun SelectionActionBar(
                     modifier = Modifier.weight(1f),
                 )
                 SelectionActionButton(
-                    icon = if (unhide) FcgIcons.Eye else FcgIcons.EyeOff,
+                    icon = if (unhide) FcgIcons.Visibility else FcgIcons.VisibilityOff,
                     label = if (unhide) "Unhide" else "Hide",
                     enabled = enabled,
                     onClick = { callbacks.onHideSelected(unhide) },
                     modifier = Modifier.weight(1f),
                 )
                 SelectionActionButton(
-                    icon = FcgIcons.CloudBackup,
+                    icon = FcgIcons.CloudUpload,
                     label = "Back up",
                     enabled = enabled,
                     onClick = { callbacks.onBackupSelected(state.selectedIds) },
@@ -588,13 +589,13 @@ private fun ViewModeToggle(
     ) {
         ViewModeTab(
             label = "Timeline",
-            icon = FcgIcons.Timeline,
+            icon = FcgIcons.Schedule,
             selected = current == GalleryViewMode.TIMELINE,
             onClick = { onSelect(GalleryViewMode.TIMELINE) },
         )
         ViewModeTab(
             label = "Albums",
-            icon = FcgIcons.Albums,
+            icon = FcgIcons.GridView,
             selected = current == GalleryViewMode.ALBUMS,
             onClick = { onSelect(GalleryViewMode.ALBUMS) },
         )
@@ -767,7 +768,7 @@ private fun BannersColumn(
     ) {
         if (hasHiddenBanner) {
             InfoBanner(
-                icon = FcgIcons.EyeOff,
+                icon = FcgIcons.VisibilityOff,
                 text = "Hidden items are listed here. Hiding does not delete local files or any Telegram backup.",
                 containerColor = colors.infoContainer,
                 contentColor = colors.onSemanticContainer,
@@ -1105,7 +1106,7 @@ private fun DetailsSheetContent(
                     onClick = { callbacks.onOpenItem(item.id) },
                     modifier = Modifier.fillMaxWidth().heightIn(min = FcgDimens.touchTarget),
                 ) {
-                    Icon(FcgIcons.Play, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(FcgIcons.PlayArrowFill, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(FcgDimens.xs))
                     Text(if (item.category == MediaCategory.VIDEO) "Play video" else "Open photo")
                 }
@@ -1123,7 +1124,7 @@ private fun DetailsSheetContent(
                 modifier = Modifier.fillMaxWidth().heightIn(min = FcgDimens.touchTarget),
             ) {
                 Icon(
-                    imageVector = if (item.hidden) FcgIcons.Eye else FcgIcons.EyeOff,
+                    imageVector = if (item.hidden) FcgIcons.Visibility else FcgIcons.VisibilityOff,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )

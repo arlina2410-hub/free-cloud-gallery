@@ -17,13 +17,23 @@ import java.util.Locale
 class GalleryUiStateTest {
     @Test
     fun adaptiveLayoutFollowsApprovedBreakpointsAndDensity() {
-        assertThat(GalleryLayout.columnsFor(360, compactDensity = false)).isEqualTo(3)
-        assertThat(GalleryLayout.columnsFor(360, compactDensity = true)).isEqualTo(4)
-        assertThat(GalleryLayout.columnsFor(599, compactDensity = false)).isEqualTo(3)
-        assertThat(GalleryLayout.columnsFor(600, compactDensity = false)).isEqualTo(4)
-        assertThat(GalleryLayout.columnsFor(839, compactDensity = true)).isEqualTo(5)
-        assertThat(GalleryLayout.columnsFor(840, compactDensity = false)).isEqualTo(5)
-        assertThat(GalleryLayout.columnsFor(840, compactDensity = true)).isEqualTo(6)
+        // P2.4 §5.6: explicit levels map 1:1 to 2–6 columns.
+        assertThat(GalleryLayout.columnsFor(360, GridDensity.LEVEL_2)).isEqualTo(2)
+        assertThat(GalleryLayout.columnsFor(360, GridDensity.LEVEL_3)).isEqualTo(3)
+        assertThat(GalleryLayout.columnsFor(360, GridDensity.LEVEL_4)).isEqualTo(4)
+        assertThat(GalleryLayout.columnsFor(360, GridDensity.LEVEL_5)).isEqualTo(5)
+        assertThat(GalleryLayout.columnsFor(360, GridDensity.LEVEL_6)).isEqualTo(6)
+        // AUTO defaults by width: <600 → 4, 600–839 → 5, ≥840 → 6.
+        assertThat(GalleryLayout.columnsFor(360, GridDensity.AUTO)).isEqualTo(4)
+        assertThat(GalleryLayout.columnsFor(599, GridDensity.AUTO)).isEqualTo(4)
+        assertThat(GalleryLayout.columnsFor(600, GridDensity.AUTO)).isEqualTo(5)
+        assertThat(GalleryLayout.columnsFor(839, GridDensity.AUTO)).isEqualTo(5)
+        assertThat(GalleryLayout.columnsFor(840, GridDensity.AUTO)).isEqualTo(6)
+        // Adaptive headers: day headers at levels 2–4, month-only at 5–6.
+        assertThat(GalleryLayout.useDayHeaders(GridDensity.LEVEL_2)).isTrue()
+        assertThat(GalleryLayout.useDayHeaders(GridDensity.LEVEL_4)).isTrue()
+        assertThat(GalleryLayout.useDayHeaders(GridDensity.LEVEL_5)).isFalse()
+        assertThat(GalleryLayout.useDayHeaders(GridDensity.LEVEL_6)).isFalse()
         assertThat(GalleryLayout.isExpandedWidth(599)).isFalse()
         assertThat(GalleryLayout.isExpandedWidth(600)).isTrue()
     }

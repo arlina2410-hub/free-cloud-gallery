@@ -30,11 +30,34 @@ enum class DateFilterPreset(val daysBack: Int?) {
 }
 
 object GalleryLayout {
-    /** Adaptive columns per P2.0 §10.1: compact 3/4, medium 4/5, expanded 5/6 standard/compact. */
-    fun columnsFor(widthDp: Int, compactDensity: Boolean): Int = when {
-        widthDp < 600 -> if (compactDensity) 4 else 3
-        widthDp < 840 -> if (compactDensity) 5 else 4
-        else -> if (compactDensity) 6 else 5
+    /**
+     * Column levels (P2.4 §5.6): [com.fcg.app.platform.GridDensity.AUTO] resolves columns from
+     * window width (< 600 dp → 4, 600–839 → 5, ≥ 840 → 6); explicit levels map 1:1 to 2–6 columns.
+     */
+    fun columnsFor(widthDp: Int, level: com.fcg.app.platform.GridDensity): Int = when (level) {
+        com.fcg.app.platform.GridDensity.LEVEL_2 -> 2
+        com.fcg.app.platform.GridDensity.LEVEL_3 -> 3
+        com.fcg.app.platform.GridDensity.LEVEL_4 -> 4
+        com.fcg.app.platform.GridDensity.LEVEL_5 -> 5
+        com.fcg.app.platform.GridDensity.LEVEL_6 -> 6
+        com.fcg.app.platform.GridDensity.STANDARD -> autoColumns(widthDp)
+        com.fcg.app.platform.GridDensity.COMPACT -> autoColumns(widthDp) + 1
+        com.fcg.app.platform.GridDensity.AUTO -> autoColumns(widthDp)
+    }
+
+    private fun autoColumns(widthDp: Int): Int = when {
+        widthDp < 600 -> 4
+        widthDp < 840 -> 5
+        else -> 6
+    }
+
+    /**
+     * Adaptive headers (P2.4 §5.6): levels 2–4 show sticky day headers with a serif month
+     * divider; levels 5–6 show month-only headers.
+     */
+    fun useDayHeaders(level: com.fcg.app.platform.GridDensity): Boolean = when (level) {
+        com.fcg.app.platform.GridDensity.LEVEL_5, com.fcg.app.platform.GridDensity.LEVEL_6 -> false
+        else -> true
     }
 
     fun isExpandedWidth(widthDp: Int): Boolean = widthDp >= 600

@@ -158,7 +158,7 @@ private fun DestinationCard(
         ) {
             Icon(
                 imageVector = when (destination.kind) {
-                    com.fcg.core.model.DestinationKind.SAVED_MESSAGES -> FcgIcons.CloudBackup
+                    com.fcg.core.model.DestinationKind.SAVED_MESSAGES -> FcgIcons.Cloud
                     com.fcg.core.model.DestinationKind.PRIVATE_CHANNEL -> FcgIcons.Folder
                 },
                 contentDescription = null,

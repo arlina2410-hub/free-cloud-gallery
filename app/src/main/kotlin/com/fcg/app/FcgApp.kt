@@ -91,10 +91,10 @@ import com.fcg.app.ui.backup.BackupViewModel
 import com.fcg.app.ui.settings.SettingsScreen
 import kotlinx.coroutines.delay
 
-private enum class ShellTab(val label: String, val icon: ImageVector) {
-    LOCAL("Local", FcgIcons.Gallery),
-    BACKUP("Backup", FcgIcons.CloudBackup),
-    SETTINGS("Settings", FcgIcons.Settings),
+private enum class ShellTab(val label: String) {
+    PHOTOS("Photos"),
+    ALBUMS("Albums"),
+    BACKUP("Backup"),
 }
 
 @Composable
@@ -266,7 +266,6 @@ fun FcgApp(container: AppContainer) {
                         state = state,
                         callbacks = callbacks,
                         preferences = preferences,
-                        compactDensity = preferences.gridDensity == GridDensity.COMPACT,
                         onSetTheme = container.uiPreferences::setTheme,
                         onSetGridDensity = container.uiPreferences::setGridDensity,
                         onSetReducedMotion = container.uiPreferences::setReducedMotion,
@@ -342,18 +341,17 @@ internal fun AppShell(
     state: com.fcg.app.ui.local.GalleryUiState,
     callbacks: GalleryCallbacks,
     preferences: com.fcg.app.platform.UiPreferencesState,
-    compactDensity: Boolean,
     onSetTheme: (com.fcg.app.platform.AppTheme) -> Unit,
     onSetGridDensity: (GridDensity) -> Unit,
     onSetReducedMotion: (com.fcg.app.platform.ReducedMotionMode) -> Unit,
     backupState: BackupUiState = BackupUiState(),
     backupCallbacks: BackupCallbacks = BackupCallbacks(),
 ) {
-    var tab by rememberSaveable { mutableStateOf(ShellTab.LOCAL) }
+    var tab by rememberSaveable { mutableStateOf(ShellTab.PHOTOS) }
     var backupRouteRequest by remember { mutableStateOf<BackupRoute?>(null) }
     val colors = FcgTheme.colors
 
-    BackHandler(enabled = tab != ShellTab.LOCAL) { tab = ShellTab.LOCAL }
+    BackHandler(enabled = tab != ShellTab.PHOTOS) { tab = ShellTab.PHOTOS }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val expanded = maxWidth >= 600.dp
@@ -387,29 +385,21 @@ internal fun AppShell(
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                     when (tab) {
-                        ShellTab.LOCAL -> LocalGalleryScreen(
+                        ShellTab.PHOTOS -> LocalGalleryScreen(
                             state = state,
                             callbacks = callbacks,
-                            compactDensity = compactDensity,
+                            gridLevel = preferences.gridDensity,
+                        )
+                        ShellTab.ALBUMS -> LocalGalleryScreen(
+                            state = state,
+                            callbacks = callbacks,
+                            gridLevel = preferences.gridDensity,
                         )
                         ShellTab.BACKUP -> BackupScreen(
                             state = backupState,
                             callbacks = backupCallbacks,
                             sectionRequest = backupRouteRequest,
                             onSectionRequestConsumed = { backupRouteRequest = null },
-                        )
-                        ShellTab.SETTINGS -> SettingsScreen(
-                            preferences = preferences,
-                            onSetTheme = onSetTheme,
-                            onSetGridDensity = onSetGridDensity,
-                            onSetReducedMotion = onSetReducedMotion,
-                            onOpenBackupRoute = { route ->
-                                backupRouteRequest = route
-                                tab = ShellTab.BACKUP
-                            },
-                            cacheUsage = backupState.cacheUsage,
-                            onClearCache = backupCallbacks.onClearRemoteCache,
-                            onRefreshCache = backupCallbacks.onRefreshCacheUsage,
                         )
                     }
                 }
@@ -424,6 +414,7 @@ private fun BottomNavBar(
     onSelect: (ShellTab) -> Unit,
 ) {
     val colors = FcgTheme.colors
+    val context = LocalContext.current
     Surface(color = colors.surface, contentColor = colors.onSurface) {
         Row(
             modifier = Modifier
@@ -440,6 +431,7 @@ private fun BottomNavBar(
                     selected = tab == current,
                     vertical = true,
                     onClick = { onSelect(tab) },
+                    context = context,
                 )
             }
         }
@@ -453,6 +445,7 @@ private fun NavRail(
     modifier: Modifier = Modifier,
 ) {
     val colors = FcgTheme.colors
+    val context = LocalContext.current
     Surface(
         modifier = modifier,
         color = colors.surface,
@@ -471,6 +464,7 @@ private fun NavRail(
                     selected = tab == current,
                     vertical = true,
                     onClick = { onSelect(tab) },
+                    context = context,
                     modifier = Modifier.size(width = 80.dp, height = 64.dp),
                 )
             }
@@ -484,11 +478,17 @@ private fun NavItem(
     selected: Boolean,
     vertical: Boolean,
     onClick: () -> Unit,
+    context: Context,
     modifier: Modifier = Modifier,
 ) {
     val colors = FcgTheme.colors
     val container = if (selected) colors.primaryContainer else colors.surface
-    val content = if (selected) colors.onPrimaryContainer else colors.onSurfaceMuted
+    val content = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant
+    val icon = when (tab) {
+        ShellTab.PHOTOS -> FcgIcons.PhotoLibrary
+        ShellTab.ALBUMS -> FcgIcons.GridView
+        ShellTab.BACKUP -> FcgIcons.Cloud
+    }
     val base = modifier
         .heightIn(min = 56.dp)
         .selectable(
@@ -505,7 +505,7 @@ private fun NavItem(
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
         ) {
             Icon(
-                imageVector = tab.icon,
+                imageVector = icon,
                 contentDescription = null,
                 tint = content,
                 modifier = Modifier.size(FcgDimens.iconSize),
@@ -522,7 +522,7 @@ private fun NavItem(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                imageVector = tab.icon,
+                imageVector = icon,
                 contentDescription = null,
                 tint = content,
                 modifier = Modifier.size(FcgDimens.iconSize),

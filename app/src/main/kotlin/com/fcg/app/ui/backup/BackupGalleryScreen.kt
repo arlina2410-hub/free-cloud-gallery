@@ -271,7 +271,7 @@ private fun BackedUpGalleryContent(
         } else if (state.confirmedBackups.isEmpty()) {
             item(key = "empty") {
                 BackupEmptyState(
-                    icon = FcgIcons.CloudBackup,
+                    icon = FcgIcons.CloudUpload,
                     title = "No confirmed backups yet",
                     body = "A backup appears here only after Telegram accepts the upload and FCG saves the remote reference. Pending, failed or unconfirmed uploads are never shown as backed up.",
                 )
@@ -427,7 +427,7 @@ private fun BackupGalleryRow(
             }
             if (!selectionMode) {
                 IconButton(onClick = onOpenDetails) {
-                    Icon(FcgIcons.More, contentDescription = "Backup details for ${record.originalDisplayName}")
+                    Icon(FcgIcons.MoreVert, contentDescription = "Backup details for ${record.originalDisplayName}")
                 }
             }
         }

@@ -87,14 +87,14 @@ fun BackupQueueScreen(
         if (state.queuePaused) {
             BackupBanner(
                 text = "Queue is paused. Paused items will not run until you resume.",
-                icon = FcgIcons.Pause,
+                icon = FcgIcons.PauseFill,
                 containerColor = colors.warningContainer,
                 contentColor = colors.onSemanticContainer,
             )
         }
         if (state.workItems.isEmpty()) {
             BackupEmptyState(
-                icon = FcgIcons.Timeline,
+                icon = FcgIcons.Checklist,
                 title = "No backup work items",
                 body = "Manual backups, automatic rule matches, restores, verification and remote deletion appear here with their real state.",
             )
@@ -130,11 +130,11 @@ private fun WorkItemCard(
         ) {
             Icon(
                 imageVector = when (item.operation) {
-                    WorkOperation.UPLOAD -> FcgIcons.CloudBackup
+                    WorkOperation.UPLOAD -> FcgIcons.CloudUpload
                     WorkOperation.RESTORE -> FcgIcons.Refresh
                     WorkOperation.VERIFY_REMOTE -> FcgIcons.Check
                     WorkOperation.DELETE_REMOTE -> FcgIcons.Delete
-                    WorkOperation.RECONCILE -> FcgIcons.Timeline
+                    WorkOperation.RECONCILE -> FcgIcons.Schedule
                 },
                 contentDescription = null,
                 tint = when (item.state) {

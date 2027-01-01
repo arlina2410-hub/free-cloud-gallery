@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -108,10 +109,11 @@ object BackupFormatting {
         MediaCategory.FILE -> "File"
     }
 
+    @Composable
     fun categoryIcon(category: MediaCategory): ImageVector = when (category) {
-        MediaCategory.PHOTO -> FcgIcons.Photo
-        MediaCategory.VIDEO -> FcgIcons.Video
-        MediaCategory.FILE -> FcgIcons.File
+        MediaCategory.PHOTO -> FcgIcons.Image
+        MediaCategory.VIDEO -> FcgIcons.Movie
+        MediaCategory.FILE -> FcgIcons.Description
     }
 
     fun destinationKindLabel(kind: DestinationKind): String = when (kind) {
@@ -229,6 +231,7 @@ object BackupFormatting {
         null -> !safeDetail.isNullOrBlank()
     }
 
+    @Composable
     fun authStateIcon(state: AuthFlowState): ImageVector = when (state) {
         AuthFlowState.CONNECTED -> FcgIcons.Check
         AuthFlowState.WAITING_PHONE_NUMBER,
@@ -241,8 +244,8 @@ object BackupFormatting {
         AuthFlowState.SESSION_REVOKED,
         -> FcgIcons.Warning
         AuthFlowState.CANCELLED -> FcgIcons.Close
-        AuthFlowState.UNAVAILABLE -> FcgIcons.Unavailable
-        AuthFlowState.DISCONNECTED -> FcgIcons.CloudBackup
+        AuthFlowState.UNAVAILABLE -> FcgIcons.CloudOff
+        AuthFlowState.DISCONNECTED -> FcgIcons.CloudOff
     }
 
     fun gateMessage(gate: BackupAuthUiState): String? {
@@ -280,7 +283,7 @@ fun BackupSectionTabs(
                 label = { Text(section.label) },
                 leadingIcon = {
                     Icon(
-                        imageVector = section.icon,
+                        imageVector = section.icon(),
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
@@ -398,6 +401,7 @@ fun BackupBanner(
 
 @Composable
 fun BackupErrorBanner(text: String, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
     val colors = FcgTheme.colors
     BackupBanner(
         text = text,
@@ -410,6 +414,7 @@ fun BackupErrorBanner(text: String, modifier: Modifier = Modifier) {
 
 @Composable
 fun BackupSuccessBanner(text: String, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
     val colors = FcgTheme.colors
     BackupBanner(
         text = text,
