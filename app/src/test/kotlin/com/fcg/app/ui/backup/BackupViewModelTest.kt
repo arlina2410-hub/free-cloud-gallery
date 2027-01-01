@@ -7,6 +7,7 @@ import com.fcg.core.database.RestoreRecordEntity
 import com.fcg.core.database.toEntity
 import com.fcg.core.model.ArchiveScanId
 import com.fcg.core.model.DestinationId
+import com.fcg.core.model.DestinationKind
 import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.LocalMediaId
 import com.fcg.core.model.NetworkPolicy
@@ -273,6 +274,62 @@ class BackupViewModelTest {
         assertThat(vm.state.value.message!!.text).contains("Destination selected")
         assertThat(vm.state.value.selectingDestinationId).isNull()
         assertThat(vm.state.value.destinationsError).isNull()
+    }
+
+    @Test
+    fun savedMessagesDestinationRefreshSelectAndManualPreflightQueue() = runBlocking {
+        val saved = backupTestDestination(id = "dst_saved", active = false).copy(
+            kind = DestinationKind.SAVED_MESSAGES,
+            displayName = "Saved Messages",
+            remotePeerId = "42",
+        )
+        val f = BackupViewModelFixture(initialDestinations = listOf(saved)).also { fixtures += it }
+        val vm = f.createViewModel()
+        unlock(vm)
+        awaitState(vm) { vm.state.value.auth.isConnected }
+
+        vm.refreshDestinations()
+        awaitState(vm) {
+            !vm.state.value.destinationsRefreshing &&
+                vm.state.value.destinations.map { it.id } == listOf(saved.id) &&
+                vm.state.value.message?.text?.contains("Destinations refreshed") == true
+        }
+        val published = vm.state.value.destinations.single()
+        assertThat(published.kind).isEqualTo(DestinationKind.SAVED_MESSAGES)
+        assertThat(published.displayName).isEqualTo("Saved Messages")
+        assertThat(published.activeForNewWork).isFalse()
+        assertThat(vm.state.value.activeDestination).isNull()
+        assertThat(vm.state.value.destinationsError).isNull()
+
+        vm.selectDestination(saved.id)
+        awaitState(vm) {
+            vm.state.value.activeDestination?.id == saved.id &&
+                vm.state.value.message?.text?.contains("Destination selected") == true
+        }
+        val active = vm.state.value.activeDestination!!
+        assertThat(active.kind).isEqualTo(DestinationKind.SAVED_MESSAGES)
+        assertThat(active.activeForNewWork).isTrue()
+        assertThat(active.canAcceptNewWork).isTrue()
+
+        val bytes = "saved messages original".toByteArray()
+        val photo = f.localItem("saved-1", name = "Saved.jpg", bytes = bytes)
+        f.seedLocal(photo)
+        vm.prepareManualBackup(setOf(photo.first.id))
+        awaitState(vm) { vm.state.value.manualBackup != null }
+        val plan = vm.state.value.manualBackup!!
+        assertThat(plan.destinationProblem).isNull()
+        assertThat(plan.destination?.id).isEqualTo(saved.id)
+        assertThat(plan.items.single().preflight).isEqualTo(PreflightOutcome.Ready)
+
+        vm.confirmManualBackup()
+        awaitState(vm) { vm.state.value.manualBackup?.finished == true }
+        val finished = vm.state.value.manualBackup!!
+        assertThat(finished.queueing).isFalse()
+        assertThat(finished.queuedCount).isEqualTo(1)
+        assertThat(finished.items.single().result).isEqualTo("Queued for backup")
+        val work = f.queueRepository.getAll().single()
+        assertThat(work.operation).isEqualTo(WorkOperation.UPLOAD)
+        assertThat(work.destinationId).isEqualTo(saved.id)
     }
 
     @Test

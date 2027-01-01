@@ -10,6 +10,7 @@ import com.fcg.core.model.ArchiveMarkerCodec
 import com.fcg.core.model.BackupRule
 import com.fcg.core.model.BackupRuleId
 import com.fcg.core.model.DestinationId
+import com.fcg.core.model.DestinationKind
 import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.IntegrityLevel
 import com.fcg.core.model.LocalAccessState
@@ -784,6 +785,64 @@ class CoreDataIntegrationTest {
         assertThat(denied.reason).contains("Posting")
         assertThat(f.destinationRepo.getById(unpostable.id)!!.activeForNewWork).isFalse()
         assertThat(f.destinationRepo.getActive()!!.id).isEqualTo(f.destination.id)
+    }
+
+    @Test
+    fun savedMessagesDestinationPersistsRefreshSelectionAndAllowsUploadProcessing() = runTest {
+        val f = Fixture()
+        val saved = f.destination.copy(
+            kind = DestinationKind.SAVED_MESSAGES,
+            displayName = "Saved Messages",
+            remotePeerId = "42",
+            activeForNewWork = false,
+        )
+        f.gateway.registerDestination(saved)
+
+        val refreshed = f.destinationRepo.refreshFromGateway()
+        assertThat(refreshed).isInstanceOf(GatewayResult.Success::class.java)
+        val reopenedRepo = DestinationRepository(f.db, f.gateway, f.clock)
+        val persisted = reopenedRepo.getById(saved.id)!!
+        assertThat(persisted.kind).isEqualTo(DestinationKind.SAVED_MESSAGES)
+        assertThat(persisted.displayName).isEqualTo("Saved Messages")
+        assertThat(persisted.activeForNewWork).isFalse()
+        assertThat(reopenedRepo.getActive()).isNull()
+
+        val bytes = "saved destination payload".toByteArray()
+        val local = testLocalItem(
+            id = "local-saved-destination",
+            name = "Saved.jpg",
+            size = bytes.size.toLong(),
+            now = f.clock.now,
+        )
+        f.seedLocal(local to bytes)
+        val blocked = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = saved.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        )
+        assertThat(blocked).isInstanceOf(UploadEnqueueResult.Rejected::class.java)
+
+        val selection = reopenedRepo.selectActiveDestination(saved.id)
+        assertThat(selection.selectable).isTrue()
+        val active = f.destinationRepo.getActive()!!
+        assertThat(active.id).isEqualTo(saved.id)
+        assertThat(active.kind).isEqualTo(DestinationKind.SAVED_MESSAGES)
+        assertThat(active.activeForNewWork).isTrue()
+        assertThat(active.canAcceptNewWork).isTrue()
+
+        val queued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = active.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        )
+        assertThat(queued).isInstanceOf(UploadEnqueueResult.Enqueued::class.java)
+        f.orchestrator.pump()
+        val record = f.remoteRepo.getConfirmed().single()
+        assertThat(record.destinationId).isEqualTo(saved.id)
+        assertThat(record.status).isEqualTo(RemoteBackupStatus.CONFIRMED)
+        assertThat(f.gateway.storedBytesFor(record.remoteReference)).isEqualTo(bytes)
     }
 
     @Test

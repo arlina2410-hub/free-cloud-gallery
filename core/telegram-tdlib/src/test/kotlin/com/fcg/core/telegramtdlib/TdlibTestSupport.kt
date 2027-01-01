@@ -8,6 +8,7 @@ import com.fcg.core.model.Sha256
 import com.fcg.core.security.AesGcmSecretStore
 import com.fcg.core.security.InMemoryEncryptedBlobBackend
 import com.fcg.core.security.KeyProvider
+import com.fcg.core.security.SafeLogger
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.nio.file.Files
@@ -79,6 +80,7 @@ internal object TestSecrets {
 
 internal class TdlibTestHarness(
     val tempRoot: File = Files.createTempDirectory("fcg-tdlib-test").toFile(),
+    logger: SafeLogger? = null,
 ) {
     val credentials = TdlibCredentials.from("123456", "0123456789abcdef0123456789abcdef")!!
     val storage = TdlibStorageConfig(
@@ -91,7 +93,7 @@ internal class TdlibTestHarness(
     )
     val secretStore = TestSecrets.store()
     val factory = FakeTdlibClientFactory()
-    val gateway = TdlibTelegramGateway(credentials, storage, secretStore, factory)
+    val gateway = TdlibTelegramGateway(credentials, storage, secretStore, factory, logger)
 
     val client: FakeTdlibClient
         get() = factory.client

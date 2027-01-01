@@ -82,7 +82,23 @@ class TdlibErrorsTest {
     fun `not found detection covers TDLib 404 responses`() {
         assertTrue(TdlibErrors.isNotFound(TdlibRequestException(404, "Not Found")))
         assertTrue(TdlibErrors.isNotFound(TdlibRequestException(400, "Message not found")))
+        assertTrue(TdlibErrors.isNotFound(TdlibRequestException(400, "Chat list not found")))
         assertFalse(TdlibErrors.isNotFound(TdlibRequestException(500, "Internal")))
+    }
+
+    @Test
+    fun `session auth failure classification ignores local client failures`() {
+        assertTrue(TdlibErrors.isSessionAuthFailure(TdlibRequestException(401, "AUTH_KEY_UNREGISTERED")))
+        assertTrue(TdlibErrors.isSessionAuthFailure(TdlibRequestException(401, "SESSION_REVOKED")))
+        assertTrue(
+            TdlibErrors.isSessionAuthFailure(
+                TdlibCategoryException(ErrorCategory.AUTH_REQUIRED, "Telegram authorization is required"),
+            ),
+        )
+        assertFalse(TdlibErrors.isSessionAuthFailure(TdlibRequestException(404, "Not Found")))
+        assertFalse(TdlibErrors.isSessionAuthFailure(TdlibTransportException(RuntimeException("network"))))
+        assertFalse(TdlibErrors.isSessionAuthFailure(TdlibUnavailableException("local client unavailable")))
+        assertFalse(TdlibErrors.isSessionAuthFailure(TdlibConfigurationException("local storage unavailable")))
     }
 
     @Test

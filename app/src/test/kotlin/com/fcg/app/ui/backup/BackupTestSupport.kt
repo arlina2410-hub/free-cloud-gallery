@@ -142,6 +142,7 @@ class BackupViewModelFixture(
     private val authConfig: AuthGateConfig = AuthGateConfig(),
     maxCacheBytes: Long = 2L * 1024L * 1024L,
     private val canDelete: Boolean = true,
+    initialDestinations: List<BackupDestination>? = null,
 ) {
     val clock = MutableClock(1_700_000_000_000L)
     var authAttempt: AuthAttemptResult = AuthAttemptResult.Success
@@ -163,7 +164,7 @@ class BackupViewModelFixture(
 
     val destination: BackupDestination = backupTestDestination(canDelete = canDelete)
     val gateway = InMemoryTelegramGateway(
-        destinations = listOf(destination),
+        destinations = initialDestinations ?: listOf(destination),
         timeProvider = clock,
         expectedCode = expectedCode,
         expectedPassword = expectedPassword,

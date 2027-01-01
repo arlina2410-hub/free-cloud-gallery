@@ -1,11 +1,14 @@
 package com.fcg.core.telegramtdlib
 
+import com.fcg.core.model.DestinationAvailability
 import com.fcg.core.model.DestinationKind
+import com.fcg.core.model.DestinationSelectionPolicy
 import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.RemoteReference
 import com.fcg.core.model.Sha256
 import com.fcg.core.security.AesGcmSecretStore
 import com.fcg.core.security.InMemoryEncryptedBlobBackend
+import com.fcg.core.security.SafeLogger
 import com.fcg.core.security.SecretStoreException
 import com.fcg.core.security.SecretStoreFailure
 import com.fcg.core.telegramapi.AuthFlowState
@@ -77,6 +80,274 @@ class TdlibTelegramGatewayTest {
         assertEquals(2_000L * 1024L * 1024L, channel.capabilities.maxDownloadBytes)
         assertFalse(saved.capabilities.canVerifyRemoteSha256)
         assertTrue(destinations.none { it.remotePeerId == TdlibTestData.PUBLIC_CHANNEL_ID.toString() })
+    }
+
+    @Test
+    fun `authenticated account with no private channels still lists Saved Messages`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                is TdApi.GetMe -> TdlibTestData.user()
+                is TdApi.CreatePrivateChat -> TdlibTestData.privateChat()
+                is TdApi.LoadChats -> throw TdlibRequestException(404, "Not Found")
+                is TdApi.GetChats -> throw TdlibRequestException(400, "Chat list not found")
+                else -> TdApi.Ok()
+            }
+        }
+
+        val destinations = harness.gateway.listDestinations().success()
+        assertEquals(1, destinations.size)
+        val saved = destinations.single()
+        assertEquals(DestinationKind.SAVED_MESSAGES, saved.kind)
+        assertEquals("Saved Messages", saved.displayName)
+        assertEquals(TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID), saved.id)
+        assertEquals(TdlibTestData.SELF_CHAT_ID.toString(), saved.remotePeerId)
+        assertTrue(saved.membershipConfirmed)
+        assertTrue(saved.canPost)
+        assertEquals(DestinationAvailability.AVAILABLE, saved.availability)
+        assertEquals(2, harness.client.sent<TdApi.LoadChats>().size)
+        assertEquals(2, harness.client.sent<TdApi.GetChats>().size)
+        val create = harness.client.sent<TdApi.CreatePrivateChat>().single()
+        assertEquals(TdlibTestData.ACCOUNT_ID, create.userId)
+        assertTrue(create.force)
+    }
+
+    @Test
+    fun `private channel lookup error is isolated from Saved Messages discovery`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                is TdApi.GetMe -> TdlibTestData.user()
+                is TdApi.CreatePrivateChat -> TdlibTestData.privateChat()
+                is TdApi.LoadChats -> throw TdlibRequestException(404, "Not Found")
+                is TdApi.GetChats -> TdApi.Chats(
+                    2,
+                    longArrayOf(TdlibTestData.SELF_CHAT_ID, TdlibTestData.CHANNEL_ID),
+                )
+                is TdApi.GetChat -> when (function.chatId) {
+                    TdlibTestData.SELF_CHAT_ID -> TdlibTestData.privateChat()
+                    TdlibTestData.CHANNEL_ID -> TdlibTestData.channelChat()
+                    else -> throw TdlibRequestException(404, "Chat not found")
+                }
+                is TdApi.GetSupergroup -> TdlibTestData.privateSupergroup()
+                is TdApi.GetChatMember -> throw TdlibRequestException(400, "USER_NOT_PARTICIPANT")
+                else -> TdApi.Ok()
+            }
+        }
+
+        val destinations = harness.gateway.listDestinations().success()
+        assertEquals(1, destinations.size)
+        assertEquals(DestinationKind.SAVED_MESSAGES, destinations.single().kind)
+        assertTrue(harness.client.sent<TdApi.GetChatMember>().isNotEmpty())
+    }
+
+    @Test
+    fun `Saved Messages discovery falls back to GetChat when forced creation fails`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                is TdApi.GetMe -> TdlibTestData.user()
+                is TdApi.CreatePrivateChat -> throw TdlibRequestException(400, "Chat not found")
+                is TdApi.GetChat -> when (function.chatId) {
+                    TdlibTestData.ACCOUNT_ID -> TdlibTestData.privateChat(
+                        id = TdlibTestData.ACCOUNT_ID,
+                        userId = TdlibTestData.ACCOUNT_ID,
+                    )
+                    else -> throw TdlibRequestException(404, "Chat not found")
+                }
+                is TdApi.LoadChats -> throw TdlibRequestException(404, "Not Found")
+                is TdApi.GetChats -> throw TdlibRequestException(400, "Chat list not found")
+                else -> TdApi.Ok()
+            }
+        }
+
+        val destinations = harness.gateway.listDestinations().success()
+        val saved = destinations.single()
+        assertEquals(DestinationKind.SAVED_MESSAGES, saved.kind)
+        assertEquals(TdlibTestData.destinationId(TdlibTestData.ACCOUNT_ID), saved.id)
+        assertEquals(TdlibTestData.ACCOUNT_ID.toString(), saved.remotePeerId)
+        val create = harness.client.sent<TdApi.CreatePrivateChat>().single()
+        assertEquals(TdlibTestData.ACCOUNT_ID, create.userId)
+        assertTrue(create.force)
+        assertTrue(harness.client.sent<TdApi.GetChat>().any { it.chatId == TdlibTestData.ACCOUNT_ID })
+    }
+
+    @Test
+    fun `Saved Messages discovery fails closed without a verified self chat`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                is TdApi.GetMe -> TdlibTestData.user()
+                is TdApi.CreatePrivateChat -> TdlibTestData.privateChat(
+                    id = 555L,
+                    userId = 999L,
+                )
+                is TdApi.GetChat -> throw TdlibRequestException(404, "Chat not found")
+                else -> TdApi.Ok()
+            }
+        }
+
+        val failure = harness.gateway.listDestinations().failure()
+        assertEquals(ErrorCategory.TRANSIENT_SERVICE, failure.category)
+        assertFalse(failure.safeDetail.orEmpty().contains("Chat not found"))
+        assertTrue(harness.client.sent<TdApi.LoadChats>().isEmpty())
+    }
+
+    @Test
+    fun `Saved Messages discovery propagates explicit session authorization failure`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                is TdApi.GetMe -> TdlibTestData.user()
+                is TdApi.CreatePrivateChat -> throw TdlibRequestException(401, "AUTH_KEY_UNREGISTERED")
+                else -> TdApi.Ok()
+            }
+        }
+
+        val failure = harness.gateway.listDestinations().failure()
+        assertEquals(ErrorCategory.SESSION_EXPIRED, failure.category)
+        assertTrue(harness.client.sent<TdApi.LoadChats>().isEmpty())
+    }
+
+    @Test
+    fun `public channel is never offered or accepted as a destination`() = runBlocking {
+        val publicId = TdlibTestData.destinationId(TdlibTestData.PUBLIC_CHANNEL_ID)
+        val destinations = harness.gateway.listDestinations().success()
+        assertTrue(destinations.none { it.id == publicId })
+        assertTrue(destinations.none { it.remotePeerId == TdlibTestData.PUBLIC_CHANNEL_ID.toString() })
+
+        assertEquals(
+            ErrorCategory.DESTINATION_UNAVAILABLE,
+            harness.gateway.verifyDestination(publicId).failure().category,
+        )
+        val bytes = "public-channel-attempt".toByteArray()
+        val upload = harness.gateway.uploadOriginal(
+            RemoteUploadRequest(
+                destinationId = publicId,
+                destinationPeerId = TdlibTestData.PUBLIC_CHANNEL_ID.toString(),
+                clientToken = "fcg-public-channel-rejected",
+                marker = TdlibTestData.marker(sha256 = Sha256.hex(bytes)),
+                originalDisplayName = "photo.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = bytes.size.toLong(),
+                sha256 = Sha256.hex(bytes),
+                content = ContentStreamProvider { ByteArrayInputStream(bytes) },
+            ),
+        ).failure()
+        assertEquals(ErrorCategory.DESTINATION_UNAVAILABLE, upload.category)
+        assertTrue(harness.client.sent<TdApi.SendMessage>().isEmpty())
+    }
+
+    @Test
+    fun `private channel without posting permission is reported ineligible`() = runBlocking {
+        harness.factory.responder = { function ->
+            if (function is TdApi.GetChatMember) {
+                TdApi.ChatMember(
+                    TdApi.MessageSenderUser(TdlibTestData.ACCOUNT_ID),
+                    "",
+                    0,
+                    0,
+                    TdApi.ChatMemberStatusMember(),
+                )
+            } else {
+                backend.handle(function)
+            }
+        }
+        val destinations = harness.gateway.listDestinations().success()
+        val channel = destinations.single { it.kind == DestinationKind.PRIVATE_CHANNEL }
+        assertTrue(channel.membershipConfirmed)
+        assertFalse(channel.canPost)
+        assertFalse(channel.capabilities.canUploadOriginal)
+        assertEquals(DestinationAvailability.AVAILABLE, channel.availability)
+        val validation = DestinationSelectionPolicy.validate(
+            kind = channel.kind,
+            membershipConfirmed = channel.membershipConfirmed,
+            canPost = channel.canPost,
+            canUploadOriginal = channel.capabilities.canUploadOriginal,
+            availability = channel.availability,
+        )
+        assertFalse(validation.selectable)
+        assertTrue(validation.reason.orEmpty().contains("Posting"))
+    }
+
+    @Test
+    fun `destination diagnostics are stage-only and never expose identifiers or raw errors`() = runBlocking {
+        val logs = mutableListOf<String>()
+        val logger = SafeLogger({ _, _, message -> logs += message }, "FCG")
+        val local = TdlibTestHarness(logger = logger)
+        val accountId = 987654321L
+        val selfChatId = 555666777L
+        val channelChatId = -100123456789L
+        val supergroupId = 123456L
+        try {
+            local.factory.responder = { function ->
+                when (function) {
+                    is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                    is TdApi.GetMe -> TdlibTestData.user(accountId).apply {
+                        firstName = "SensitiveFirst"
+                        lastName = "SensitiveLast"
+                    }
+                    is TdApi.CreatePrivateChat -> TdlibTestData.privateChat(
+                        id = selfChatId,
+                        userId = accountId,
+                    ).apply { title = "Sensitive Saved Title" }
+                    is TdApi.LoadChats -> throw TdlibRequestException(
+                        400,
+                        "Chat list not found secret=TOPSECRET token=SYNTHETIC-TOKEN /data/user/0/com.fcg.app",
+                    )
+                    is TdApi.GetChats -> TdApi.Chats(
+                        2,
+                        longArrayOf(selfChatId, channelChatId),
+                    )
+                    is TdApi.GetChat -> TdlibTestData.channelChat(
+                        id = channelChatId,
+                        supergroupId = supergroupId,
+                        title = "Sensitive Channel Title",
+                    )
+                    is TdApi.GetSupergroup -> TdlibTestData.privateSupergroup(id = supergroupId)
+                    is TdApi.GetChatMember -> throw TdlibRequestException(
+                        403,
+                        "CHAT_ADMIN_REQUIRED Sensitive Channel Title phone=+15551234567",
+                    )
+                    else -> TdApi.Ok()
+                }
+            }
+
+            val destinations = local.gateway.listDestinations().success()
+            assertEquals(1, destinations.size)
+            assertEquals(DestinationKind.SAVED_MESSAGES, destinations.single().kind)
+
+            val text = logs.joinToString("\n")
+            assertTrue(text.contains("stage=destinations_account outcome=ok"))
+            assertTrue(text.contains("stage=destinations_saved_messages outcome=ok_force"))
+            assertTrue(text.contains("stage=chat_list_main_load outcome=not_found"))
+            assertTrue(
+                text.contains(
+                    "stage=destinations_channel_lookup outcome=skipped category=DESTINATION_UNAVAILABLE tdlib_code=403",
+                ),
+            )
+            assertTrue(text.contains("stage=destinations_private_channels outcome=degraded"))
+            assertTrue(text.contains("stage=destinations outcome=ok"))
+            val forbidden = listOf(
+                accountId.toString(),
+                selfChatId.toString(),
+                channelChatId.toString().removePrefix("-"),
+                supergroupId.toString(),
+                "Sensitive",
+                "TOPSECRET",
+                "SYNTHETIC-TOKEN",
+                "CHAT_ADMIN_REQUIRED",
+                "Chat list not found",
+                "+15551234567",
+                "/data/user/0",
+                "0123456789abcdef0123456789abcdef",
+            )
+            for (value in forbidden) {
+                assertFalse("diagnostics leaked '$value': $text", text.contains(value))
+            }
+        } finally {
+            local.cleanup()
+        }
     }
 
     @Test

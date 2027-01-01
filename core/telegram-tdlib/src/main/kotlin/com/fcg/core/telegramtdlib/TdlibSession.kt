@@ -1,11 +1,13 @@
 package com.fcg.core.telegramtdlib
 
 import com.fcg.core.security.AesGcmSecretStore
+import com.fcg.core.security.SafeLogger
 import com.fcg.core.security.SecretBytes
 import com.fcg.core.security.SecretStoreException
 import com.fcg.core.telegramapi.AuthFlowState
 import com.fcg.core.telegramapi.AuthStatus
 import com.fcg.core.telegramapi.AuthUnavailableReason
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +39,7 @@ internal class TdlibSession(
     private val storage: TdlibStorageConfig,
     private val secretStore: AesGcmSecretStore,
     private val clientFactory: TdlibClientFactory,
+    private val logger: SafeLogger? = null,
     private val secureRandom: SecureRandom = SecureRandom(),
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -256,37 +259,68 @@ internal class TdlibSession(
     suspend fun listChatIds(): Set<Long> {
         val ids = LinkedHashSet<Long>()
         ids += chats.keys
-        for (list in listOf(TdApi.ChatListMain(), TdApi.ChatListArchive())) {
-            var lastSize = -1
-            var noProgress = 0
-            var page = 0
-            while (page < MAX_LOAD_CHAT_PAGES) {
-                page++
-                try {
-                    request(TdApi.LoadChats(list, LOAD_CHATS_PAGE_SIZE))
-                } catch (e: Throwable) {
-                    if (TdlibErrors.isNotFound(e)) break
-                    throw e
-                }
-                val loaded = try {
-                    request(TdApi.GetChats(list, GET_CHATS_LIMIT)) as? TdApi.Chats
-                } catch (e: Throwable) {
-                    if (TdlibErrors.isNotFound(e)) null else throw e
-                }
-                if (loaded != null) {
-                    ids += loaded.chatIds.toList()
-                }
-                ids += chats.keys
-                if (ids.size == lastSize) {
-                    noProgress++
-                    if (noProgress >= 3) break
-                } else {
-                    lastSize = ids.size
-                    noProgress = 0
-                }
+        val lists = listOf(
+            "main" to TdApi.ChatListMain(),
+            "archive" to TdApi.ChatListArchive(),
+        )
+        for ((label, list) in lists) {
+            try {
+                loadChatIdsFromList(label, list, ids)
+                TdlibDiagnostics.stage(logger, "chat_list_$label", "ok")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Throwable) {
+                TdlibDiagnostics.stage(logger, "chat_list_$label", "failed", e)
+                if (TdlibErrors.isSessionAuthFailure(e)) throw e
+                // A single chat-list failure must not hide Saved Messages or the other list.
             }
         }
         return ids
+    }
+
+    private suspend fun loadChatIdsFromList(
+        label: String,
+        list: TdApi.ChatList,
+        ids: MutableSet<Long>,
+    ) {
+        var lastSize = -1
+        var noProgress = 0
+        var page = 0
+        var loadExhausted = false
+        while (page < MAX_LOAD_CHAT_PAGES) {
+            page++
+            if (!loadExhausted) {
+                try {
+                    request(TdApi.LoadChats(list, LOAD_CHATS_PAGE_SIZE))
+                } catch (e: Throwable) {
+                    if (TdlibErrors.isNotFound(e)) {
+                        // LoadChats returns not-found once the list is fully loaded or absent.
+                        // The cached GetChats result is still useful, so query it below.
+                        loadExhausted = true
+                        TdlibDiagnostics.stage(logger, "chat_list_${label}_load", "not_found")
+                    } else {
+                        throw e
+                    }
+                }
+            }
+            val loaded = try {
+                request(TdApi.GetChats(list, GET_CHATS_LIMIT)) as? TdApi.Chats
+            } catch (e: Throwable) {
+                if (TdlibErrors.isNotFound(e)) null else throw e
+            }
+            if (loaded != null) {
+                ids += loaded.chatIds.toList()
+            }
+            ids += chats.keys
+            if (loadExhausted) break
+            if (ids.size == lastSize) {
+                noProgress++
+                if (noProgress >= 3) break
+            } else {
+                lastSize = ids.size
+                noProgress = 0
+            }
+        }
     }
 
     suspend fun loadSavedMessagesTopics(): List<TdApi.SavedMessagesTopic> {

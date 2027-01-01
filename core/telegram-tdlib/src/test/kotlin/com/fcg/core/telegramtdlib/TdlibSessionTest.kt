@@ -138,6 +138,107 @@ class TdlibSessionTest {
     }
 
     @Test
+    fun `listChatIds still reads GetChats after an immediate LoadChats not found`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                is TdApi.GetMe -> TdlibTestData.user()
+                is TdApi.LoadChats -> throw TdlibRequestException(404, "Not Found")
+                is TdApi.GetChats -> TdApi.Chats(2, longArrayOf(100L, 101L))
+                else -> TdApi.Ok()
+            }
+        }
+        val session = session()
+        try {
+            session.ensureStarted()
+            val ids = session.listChatIds()
+            assertTrue(ids.containsAll(listOf(100L, 101L)))
+            assertEquals(2, harness.client.sent<TdApi.LoadChats>().size)
+            assertEquals(2, harness.client.sent<TdApi.GetChats>().size)
+        } finally {
+            session.shutdown()
+        }
+    }
+
+    @Test
+    fun `listChatIds treats 400 chat list not found as a non fatal exhausted list`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                is TdApi.GetMe -> TdlibTestData.user()
+                is TdApi.LoadChats -> throw TdlibRequestException(400, "Chat list not found")
+                is TdApi.GetChats -> throw TdlibRequestException(400, "Chat list not found")
+                else -> TdApi.Ok()
+            }
+        }
+        val session = session()
+        try {
+            session.ensureStarted()
+            val ids = session.listChatIds()
+            assertTrue(ids.isEmpty())
+            assertEquals(2, harness.client.sent<TdApi.LoadChats>().size)
+            assertEquals(2, harness.client.sent<TdApi.GetChats>().size)
+        } finally {
+            session.shutdown()
+        }
+    }
+
+    @Test
+    fun `listChatIds isolates one failed list and preserves the other list`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                is TdApi.GetMe -> TdlibTestData.user()
+                is TdApi.LoadChats -> {
+                    if (function.chatList is TdApi.ChatListMain) {
+                        throw TdlibRequestException(500, "Internal")
+                    }
+                    throw TdlibRequestException(404, "Not Found")
+                }
+                is TdApi.GetChats -> {
+                    if (function.chatList is TdApi.ChatListArchive) {
+                        TdApi.Chats(1, longArrayOf(222L))
+                    } else {
+                        throw TdlibRequestException(500, "Internal")
+                    }
+                }
+                else -> TdApi.Ok()
+            }
+        }
+        val session = session()
+        try {
+            session.ensureStarted()
+            val ids = session.listChatIds()
+            assertTrue(ids.contains(222L))
+            assertFalse(ids.contains(100L))
+        } finally {
+            session.shutdown()
+        }
+    }
+
+    @Test
+    fun `listChatIds propagates explicit session auth failure`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateReady()
+                is TdApi.GetMe -> TdlibTestData.user()
+                is TdApi.LoadChats -> throw TdlibRequestException(401, "AUTH_KEY_UNREGISTERED")
+                else -> TdApi.Ok()
+            }
+        }
+        val session = session()
+        try {
+            session.ensureStarted()
+            val thrown = runCatching { session.listChatIds() }.exceptionOrNull()
+            assertTrue(thrown is TdlibRequestException)
+            assertEquals(401, (thrown as TdlibRequestException).code)
+            assertEquals(1, harness.client.sent<TdApi.LoadChats>().size)
+        } finally {
+            session.shutdown()
+        }
+    }
+
+    @Test
     fun `logout clears local session data and the database key`() = runBlocking {
         harness.storage.databaseDirectory.mkdirs()
         harness.storage.filesDirectory.mkdirs()

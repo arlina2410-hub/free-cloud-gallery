@@ -112,6 +112,8 @@ class AppContainer(
      * hash is an application identifier, not a user secret; the user's session and TDLib database
      * key are protected separately.
      */
+    val logger = SafeLogger(AndroidLogSink, baseTag = "FCG")
+
     val gateway: TelegramGateway = createTelegramGateway(telegramApiId, telegramApiHash)
 
     val mediaPermissionInspector = AndroidMediaPermissionInspector(appContext)
@@ -134,8 +136,6 @@ class AppContainer(
     val remoteBackupRepository = RemoteBackupRepository(database, timeProvider)
     val backupQueueRepository = BackupQueueRepository(database, timeProvider)
     val restoreHistoryRepository = RestoreHistoryRepository(database)
-
-    val logger = SafeLogger(AndroidLogSink, baseTag = "FCG")
 
     val backupCoordinator = BackupCoordinator(
         contentAccess = localContentAccess,
@@ -249,7 +249,7 @@ class AppContainer(
             stagingDirectory = File(appContext.cacheDir, "telegram-upload-staging"),
             systemVersion = "Android ${Build.VERSION.RELEASE}",
         )
-        return TdlibTelegramGateway(credentials, storage, secretStore)
+        return TdlibTelegramGateway(credentials, storage, secretStore, logger)
     }
 
     private companion object {

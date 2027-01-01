@@ -151,6 +151,19 @@ internal object TdlibErrors {
     }
 
     /**
+     * True only for an explicit Telegram/TDLib session authorization failure. Generic local
+     * client/transport failures are excluded so one failed destination lookup cannot be mistaken
+     * for a revoked session or hide Saved Messages.
+     */
+    fun isSessionAuthFailure(throwable: Throwable): Boolean = when (throwable) {
+        is TdlibRequestException,
+        is TdlibSendException,
+        is TdlibCategoryException,
+        -> isAuthFailure(throwable)
+        else -> false
+    }
+
+    /**
      * Builds a safe storage diagnostic from FCG's controlled operation message plus the redacted
      * root exception class/message. TDLib raw messages and secret values are never included.
      */

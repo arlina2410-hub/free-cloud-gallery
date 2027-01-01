@@ -11,6 +11,7 @@ import com.fcg.core.model.RemoteFileMetadata
 import com.fcg.core.model.RemoteReference
 import com.fcg.core.model.StableIds
 import com.fcg.core.security.AesGcmSecretStore
+import com.fcg.core.security.SafeLogger
 import com.fcg.core.telegramapi.ArchivePage
 import com.fcg.core.telegramapi.ArchiveRemoteItem
 import com.fcg.core.telegramapi.AuthFlowState
@@ -50,14 +51,22 @@ class TdlibTelegramGateway internal constructor(
     private val storage: TdlibStorageConfig,
     secretStore: AesGcmSecretStore,
     clientFactory: TdlibClientFactory,
+    private val logger: SafeLogger? = null,
 ) : TelegramGateway {
     constructor(
         credentials: TdlibCredentials,
         storage: TdlibStorageConfig,
         secretStore: AesGcmSecretStore,
-    ) : this(credentials, storage, secretStore, RealTdlibClientFactory)
+    ) : this(credentials, storage, secretStore, RealTdlibClientFactory, null)
 
-    private val session = TdlibSession(credentials, storage, secretStore, clientFactory)
+    constructor(
+        credentials: TdlibCredentials,
+        storage: TdlibStorageConfig,
+        secretStore: AesGcmSecretStore,
+        logger: SafeLogger?,
+    ) : this(credentials, storage, secretStore, RealTdlibClientFactory, logger)
+
+    private val session = TdlibSession(credentials, storage, secretStore, clientFactory, logger)
     private val stager = TdlibUploadStager(storage.stagingDirectory).also {
         it.cleanupOrphanedUploads()
     }
@@ -603,48 +612,140 @@ class TdlibTelegramGateway internal constructor(
     }
 
     private suspend fun listDestinationsInternal(): List<BackupDestination> {
-        val me = session.getMe()
+        val me = try {
+            session.getMe()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Throwable) {
+            TdlibDiagnostics.stage(logger, "destinations_account", "failed", e)
+            throw e
+        }
+        TdlibDiagnostics.stage(logger, "destinations_account", "ok")
         val now = System.currentTimeMillis()
-        val selfChat = session.request(TdApi.CreatePrivateChat(me.id, false)) as? TdApi.Chat
-            ?: throw TdlibUnavailableException("Telegram Saved Messages chat is unavailable")
+        val selfChat = discoverSavedMessagesChat(me)
         val saved = savedMessagesDestination(selfChat.id, me.id, now, isPremium = me.isPremium)
         val results = LinkedHashMap<String, BackupDestination>()
         results[saved.id.value] = saved
-        for (chatId in session.listChatIds()) {
+
+        val chatIds = try {
+            session.listChatIds()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (TdlibErrors.isSessionAuthFailure(e)) {
+                TdlibDiagnostics.stage(logger, "destinations_chat_lists", "failed", e)
+                throw e
+            }
+            TdlibDiagnostics.stage(logger, "destinations_chat_lists", "skipped", e)
+            // Saved Messages does not depend on chat-list or private-channel discovery.
+            emptySet()
+        }
+
+        var skippedChannel = false
+        var rateLimited = false
+        for (chatId in chatIds) {
             if (chatId == selfChat.id) continue
-            val chat = try {
-                session.getChat(chatId)
-            } catch (e: Throwable) {
-                if (TdlibErrors.isNotFound(e)) continue
-                val mapped = TdlibErrors.toGatewayError(e)
-                if (mapped.category == ErrorCategory.DESTINATION_UNAVAILABLE ||
-                    mapped.category == ErrorCategory.AUTH_REQUIRED
-                ) {
-                    continue
+            try {
+                val destination = channelDestinationForChat(chatId, me, now)
+                if (destination != null && destination.membershipConfirmed) {
+                    results[destination.id.value] = destination
                 }
-                throw e
-            }
-            val type = chat.type as? TdApi.ChatTypeSupergroup ?: continue
-            if (!type.isChannel) continue
-            val supergroup = try {
-                session.getSupergroup(type.supergroupId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Throwable) {
-                if (TdlibErrors.isNotFound(e) || isDestinationInaccessible(e)) continue
-                throw e
-            }
-            if (!isPrivateChannel(supergroup)) continue
-            val member = try {
-                session.getChatMember(chat.id, me.id)
-            } catch (e: Throwable) {
-                if (TdlibErrors.isNotFound(e) || isDestinationInaccessible(e)) continue
-                throw e
-            }
-            val destination = channelDestination(chat, supergroup, member, me.id, now, isPremium = me.isPremium)
-            if (destination.membershipConfirmed) {
-                results[destination.id.value] = destination
+                if (TdlibErrors.isSessionAuthFailure(e)) {
+                    TdlibDiagnostics.stage(logger, "destinations_private_channels", "failed", e)
+                    throw e
+                }
+                if (!skippedChannel) {
+                    TdlibDiagnostics.stage(logger, "destinations_channel_lookup", "skipped", e)
+                }
+                skippedChannel = true
+                if (TdlibDiagnostics.category(e) == ErrorCategory.REMOTE_RATE_LIMIT) {
+                    rateLimited = true
+                    TdlibDiagnostics.stage(logger, "destinations_private_channels", "rate_limited", e)
+                    break
+                }
             }
         }
+        if (!rateLimited) {
+            TdlibDiagnostics.stage(
+                logger,
+                "destinations_private_channels",
+                if (skippedChannel) "degraded" else "ok",
+            )
+        }
+        TdlibDiagnostics.stage(logger, "destinations", "ok")
         return results.values.toList()
+    }
+
+    private suspend fun discoverSavedMessagesChat(me: TdApi.User): TdApi.Chat {
+        var createFailure: Throwable? = null
+        try {
+            // For the current user, force=true creates/resolves the local self dialog without
+            // relying on asynchronous GetDialogQuery init state; it cannot create a chat for
+            // another user and the returned identity is verified below.
+            val chat = session.request(TdApi.CreatePrivateChat(me.id, true)) as? TdApi.Chat
+            if (chat != null && isSelfPrivateChat(chat, me.id)) {
+                TdlibDiagnostics.stage(logger, "destinations_saved_messages", "ok_force")
+                return chat
+            }
+            createFailure = TdlibCategoryException(
+                ErrorCategory.TRANSIENT_SERVICE,
+                "Telegram Saved Messages chat could not be verified",
+            )
+            TdlibDiagnostics.stage(logger, "destinations_saved_messages_create", "invalid_result")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Throwable) {
+            if (TdlibErrors.isSessionAuthFailure(e)) throw e
+            createFailure = e
+            TdlibDiagnostics.stage(logger, "destinations_saved_messages_create", "failed", e)
+        }
+
+        var fallbackFailure: Throwable? = null
+        try {
+            val chat = session.getChat(me.id)
+            if (isSelfPrivateChat(chat, me.id)) {
+                TdlibDiagnostics.stage(logger, "destinations_saved_messages", "ok_get_chat")
+                return chat
+            }
+            TdlibDiagnostics.stage(logger, "destinations_saved_messages_get_chat", "invalid_result")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Throwable) {
+            TdlibDiagnostics.stage(logger, "destinations_saved_messages_get_chat", "failed", e)
+            if (TdlibErrors.isSessionAuthFailure(e)) throw e
+            fallbackFailure = e
+        }
+
+        val failure = listOfNotNull(createFailure, fallbackFailure)
+            .firstOrNull { TdlibDiagnostics.category(it) == ErrorCategory.REMOTE_RATE_LIMIT }
+            ?: TdlibCategoryException(
+                ErrorCategory.TRANSIENT_SERVICE,
+                "Telegram Saved Messages chat could not be resolved",
+            )
+        TdlibDiagnostics.stage(logger, "destinations_saved_messages", "failed", failure)
+        throw failure
+    }
+
+    private fun isSelfPrivateChat(chat: TdApi.Chat?, accountId: Long): Boolean {
+        val type = chat?.type as? TdApi.ChatTypePrivate ?: return false
+        return chat.id > 0 && type.userId == accountId
+    }
+
+    private suspend fun channelDestinationForChat(
+        chatId: Long,
+        me: TdApi.User,
+        now: Long,
+    ): BackupDestination? {
+        val chat = session.getChat(chatId)
+        val type = chat.type as? TdApi.ChatTypeSupergroup ?: return null
+        if (!type.isChannel) return null
+        val supergroup = session.getSupergroup(type.supergroupId)
+        if (!isPrivateChannel(supergroup)) return null
+        val member = session.getChatMember(chat.id, me.id)
+        return channelDestination(chat, supergroup, member, me.id, now, isPremium = me.isPremium)
     }
 
     private suspend fun resolveDestinationById(destinationId: DestinationId): BackupDestination {
