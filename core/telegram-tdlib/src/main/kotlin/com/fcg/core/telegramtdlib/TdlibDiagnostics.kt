@@ -40,6 +40,25 @@ internal object TdlibDiagnostics {
 
     fun category(error: Throwable): ErrorCategory = TdlibErrors.toGatewayError(error).category
 
+    /**
+     * Safe download-stage diagnostics. Only caller-controlled stage/outcome/reason tokens are
+     * emitted; no file paths, filenames, chat/user identifiers, tokens or media bytes are logged.
+     */
+    fun download(
+        logger: SafeLogger?,
+        stage: String,
+        outcome: String,
+        reason: String? = null,
+    ) {
+        if (logger == null) return
+        val line = buildString {
+            append("telegram_download stage=").append(stage.safeToken())
+            append(" outcome=").append(outcome.safeToken())
+            if (reason != null) append(" reason=").append(reason.safeToken())
+        }
+        logger.warn(line)
+    }
+
     private fun String.safeToken(): String =
         filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(48).ifBlank { "unknown" }
 }

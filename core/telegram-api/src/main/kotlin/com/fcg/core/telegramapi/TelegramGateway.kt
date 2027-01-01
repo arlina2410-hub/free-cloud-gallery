@@ -3,8 +3,10 @@ package com.fcg.core.telegramapi
 import com.fcg.core.model.BackupDestination
 import com.fcg.core.model.DestinationId
 import com.fcg.core.model.ErrorCategory
+import com.fcg.core.model.PreviewThumbnail
 import com.fcg.core.model.RemoteFileMetadata
 import com.fcg.core.model.RemoteReference
+import com.fcg.core.model.RemoteThumbnailInfo
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -96,6 +98,11 @@ data class RemoteUploadRequest(
     val sizeBytes: Long,
     val sha256: String,
     val content: ContentStreamProvider,
+    /**
+     * Optional derived preview image sent alongside the original document. It is never a
+     * replacement for or alteration of the original bytes.
+     */
+    val thumbnail: PreviewThumbnail? = null,
 ) {
     init {
         require(destinationPeerId.isNotBlank()) { "destinationPeerId must not be blank" }
@@ -118,6 +125,25 @@ data class DownloadReceipt(
     val sha256: String? = null,
 )
 
+/**
+ * Receipt for a downloaded preview image. This is always separate from the original document
+ * download path; [mimeType] is an image MIME type and the byte count never describes the original.
+ */
+data class ThumbnailReceipt(
+    val bytesWritten: Long,
+    val mimeType: String,
+    val width: Int? = null,
+    val height: Int? = null,
+    val sha256: String? = null,
+) {
+    init {
+        require(bytesWritten >= 0) { "bytesWritten must not be negative" }
+        require(mimeType.isNotBlank()) { "mimeType must not be blank" }
+        require(width == null || width > 0) { "width must be positive" }
+        require(height == null || height > 0) { "height must be positive" }
+    }
+}
+
 data class ArchiveRemoteItem(
     val reference: RemoteReference,
     val marker: String? = null,
@@ -126,6 +152,7 @@ data class ArchiveRemoteItem(
     val sizeBytes: Long? = null,
     val uploadedAtMillis: Long? = null,
     val remoteAvailable: Boolean = true,
+    val thumbnail: RemoteThumbnailInfo? = null,
 ) {
     init {
         require(!remoteAvailable || !reference.remoteFileReference.isNullOrBlank()) {
@@ -197,6 +224,17 @@ interface TelegramGateway {
         sink: OutputStream,
         onProgress: (bytesTransferred: Long) -> Unit = {},
     ): GatewayResult<DownloadReceipt>
+
+    /**
+     * Retrieves only the small provider preview/thumbnail associated with a remote item, never the
+     * original document. Providers without a preview return [ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE];
+     * missing/deleted remote items return [ErrorCategory.REMOTE_UNAVAILABLE].
+     */
+    suspend fun downloadThumbnail(
+        reference: RemoteReference,
+        sink: OutputStream,
+        onProgress: (bytesTransferred: Long) -> Unit = {},
+    ): GatewayResult<ThumbnailReceipt>
 
     suspend fun enumerateDestination(
         destinationId: DestinationId,

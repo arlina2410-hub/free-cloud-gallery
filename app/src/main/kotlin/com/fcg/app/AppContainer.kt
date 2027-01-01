@@ -16,6 +16,7 @@ import com.fcg.core.data.DestinationRepository
 import com.fcg.core.data.LocalMediaRepository
 import com.fcg.core.data.RemoteBackupRepository
 import com.fcg.core.data.RemoteMediaCache
+import com.fcg.core.data.RemoteThumbnailCache
 import com.fcg.core.data.RemoteDeleteService
 import com.fcg.core.data.RestoreHistoryRepository
 import com.fcg.core.database.FcgDatabase
@@ -27,6 +28,7 @@ import com.fcg.app.platform.UiPreferences
 import com.fcg.core.media.AndroidLocalContentAccess
 import com.fcg.core.media.AndroidLocalDeleteService
 import com.fcg.core.media.AndroidMediaPermissionInspector
+import com.fcg.core.media.AndroidPreviewThumbnailGenerator
 import com.fcg.core.media.MediaStoreLocalMediaSource
 import com.fcg.core.model.DeviceConditions
 import com.fcg.core.model.LocalContentAccess
@@ -146,6 +148,8 @@ class AppContainer(
         timeProvider = timeProvider,
     )
 
+    val previewThumbnailGenerator = AndroidPreviewThumbnailGenerator()
+
     val backupOrchestrator = BackupOrchestrator(
         database = database,
         gateway = gateway,
@@ -154,6 +158,7 @@ class AppContainer(
         timeProvider = timeProvider,
         queueRepository = backupQueueRepository,
         logger = logger,
+        previewThumbnailGenerator = previewThumbnailGenerator,
     )
 
     val queueWorkRunner: QueueWorkRunner = OrchestratorQueueWorkRunner(
@@ -176,6 +181,17 @@ class AppContainer(
         directory = File(appContext.cacheDir, "remote-media-cache"),
         timeProvider = timeProvider,
     )
+
+    /**
+     * Bounded app-private cache for small Telegram preview thumbnails. It is derived only from
+     * provider thumbnails/minithumbnails and never from full originals. Orphaned/corrupt entries
+     * are cleaned on startup; clearing evicts only cached preview files.
+     */
+    val remoteThumbnailCache = RemoteThumbnailCache(
+        gateway = gateway,
+        directory = File(appContext.cacheDir, "remote-thumbnail-cache"),
+        timeProvider = timeProvider,
+    ).also { it.cleanup() }
 
     val autoBackupIngestionService = AutoBackupIngestionService(
         localMediaRepository = localMediaRepository,
@@ -205,6 +221,11 @@ class AppContainer(
      * part of the fail-closed protected-state lifecycle; never touches local media or remote data.
      */
     fun clearThumbnailCaches() {
+        try {
+            remoteThumbnailCache.clear()
+        } catch (_: Exception) {
+            // Continue clearing the image loader caches even if cache file deletion fails.
+        }
         val loader = SingletonImageLoader.get(appContext)
         loader.memoryCache?.clear()
         loader.diskCache?.clear()

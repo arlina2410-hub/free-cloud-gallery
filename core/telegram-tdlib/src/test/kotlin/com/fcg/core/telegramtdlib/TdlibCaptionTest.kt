@@ -6,6 +6,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.drinkless.tdlib.TdApi
 
 class TdlibCaptionTest {
     private val marker = TdlibTestData.marker()
@@ -62,5 +63,33 @@ class TdlibCaptionTest {
         assertNull(TdlibCaption.firstLine(""))
         assertNull(TdlibCaption.firstLine("   \nsecond"))
         assertEquals("hello", TdlibCaption.firstLine(" hello \nsecond"))
+    }
+
+    @Test
+    fun `formatted caption preserves exact marker and token behind one spoiler entity`() {
+        val formatted = requireNotNull(TdlibCaption.formatted(marker, token))
+        val plain = requireNotNull(TdlibCaption.build(marker, token))
+        assertEquals(plain, formatted.text)
+        assertEquals(1, formatted.entities.size)
+        val entity = formatted.entities.single()
+        assertEquals(0, entity.offset)
+        assertEquals(plain.length, entity.length)
+        assertTrue(entity.type is TdApi.TextEntityTypeSpoiler)
+        // Search, archive discovery, reconciliation and recovery still read the exact plain text.
+        assertEquals(marker, TdlibCaption.firstLine(formatted.text))
+        assertEquals(marker, TdlibCaption.markerFrom(formatted.text))
+        assertTrue(TdlibCaption.containsExactToken(formatted.text, token))
+        assertNotNull(com.fcg.core.model.ArchiveMarkerCodec.decode(TdlibCaption.markerFrom(formatted.text)))
+        // The entity covers the entire UTF-16 text, including any supplementary characters.
+        val unicodeMarker = TdlibTestData.marker(name = "photo-\uD83D\uDCF7.jpg")
+        val unicodeFormatted = requireNotNull(TdlibCaption.formatted(unicodeMarker, token))
+        assertEquals(unicodeFormatted.text.length, unicodeFormatted.entities.single().length)
+        assertTrue(unicodeFormatted.entities.single().offset + unicodeFormatted.entities.single().length == unicodeFormatted.text.length)
+    }
+
+    @Test
+    fun `formatted caption rejects invalid marker or token exactly like build`() {
+        assertNull(TdlibCaption.formatted("not-a-marker", token))
+        assertNull(TdlibCaption.formatted(marker, "bad\nline"))
     }
 }

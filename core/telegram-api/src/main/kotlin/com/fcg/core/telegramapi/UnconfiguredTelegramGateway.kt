@@ -86,6 +86,12 @@ class UnconfiguredTelegramGateway(
         onProgress: (bytesTransferred: Long) -> Unit,
     ): GatewayResult<DownloadReceipt> = GatewayResult.Failure(notConfigured)
 
+    override suspend fun downloadThumbnail(
+        reference: RemoteReference,
+        sink: OutputStream,
+        onProgress: (bytesTransferred: Long) -> Unit,
+    ): GatewayResult<ThumbnailReceipt> = GatewayResult.Failure(notConfigured)
+
     override suspend fun enumerateDestination(
         destinationId: DestinationId,
         pageToken: String?,

@@ -9,6 +9,7 @@ import com.fcg.core.model.DestinationKind
 import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.RemoteFileMetadata
 import com.fcg.core.model.RemoteReference
+import com.fcg.core.model.RemoteThumbnailInfo
 import com.fcg.core.model.StableIds
 import com.fcg.core.security.AesGcmSecretStore
 import com.fcg.core.security.SafeLogger
@@ -24,6 +25,7 @@ import com.fcg.core.telegramapi.RemoteAvailabilityStatus
 import com.fcg.core.telegramapi.RemoteUploadReceipt
 import com.fcg.core.telegramapi.RemoteUploadRequest
 import com.fcg.core.telegramapi.TelegramGateway
+import com.fcg.core.telegramapi.ThumbnailReceipt
 import kotlinx.coroutines.CancellationException
 import org.drinkless.tdlib.TdApi
 import java.io.File
@@ -52,6 +54,8 @@ class TdlibTelegramGateway internal constructor(
     secretStore: AesGcmSecretStore,
     clientFactory: TdlibClientFactory,
     private val logger: SafeLogger? = null,
+    downloadTimeoutMillis: Long = TdlibSession.DEFAULT_DOWNLOAD_TIMEOUT_MILLIS,
+    downloadPollIntervalMillis: Long = TdlibSession.FILE_POLL_INTERVAL_MILLIS,
 ) : TelegramGateway {
     constructor(
         credentials: TdlibCredentials,
@@ -66,7 +70,15 @@ class TdlibTelegramGateway internal constructor(
         logger: SafeLogger?,
     ) : this(credentials, storage, secretStore, RealTdlibClientFactory, logger)
 
-    private val session = TdlibSession(credentials, storage, secretStore, clientFactory, logger)
+    private val session = TdlibSession(
+        credentials = credentials,
+        storage = storage,
+        secretStore = secretStore,
+        clientFactory = clientFactory,
+        logger = logger,
+        downloadTimeoutMillis = downloadTimeoutMillis,
+        downloadPollIntervalMillis = downloadPollIntervalMillis,
+    )
     private val stager = TdlibUploadStager(storage.stagingDirectory).also {
         it.cleanupOrphanedUploads()
     }
@@ -263,7 +275,7 @@ class TdlibTelegramGateway internal constructor(
                 ),
             )
         }
-        val caption = TdlibCaption.build(request.marker, request.clientToken)
+        val formattedCaption = TdlibCaption.formatted(request.marker, request.clientToken)
             ?: return@guarded GatewayResult.Failure(
                 GatewayError(
                     category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
@@ -283,6 +295,19 @@ class TdlibTelegramGateway internal constructor(
         }
         try {
             val chatId = parseChatId(request.destinationPeerId)
+            val inputThumbnail = request.thumbnail?.let { preview ->
+                val file = stager.stageThumbnail(staged, preview)
+                if (file == null) {
+                    TdlibDiagnostics.stage(logger, "upload_thumbnail", "skipped")
+                    null
+                } else {
+                    TdApi.InputThumbnail(
+                        TdApi.InputFileLocal(file.absolutePath),
+                        preview.width,
+                        preview.height,
+                    )
+                }
+            }
             val temporary = session.request(
                 TdApi.SendMessage(
                     chatId,
@@ -291,8 +316,12 @@ class TdlibTelegramGateway internal constructor(
                     TdApi.MessageSendOptions(null, true, false, false, false, 0, false, null, 0, 0, false),
                     null,
                     TdApi.InputMessageDocument(
-                        TdApi.InputDocument(TdApi.InputFileLocal(staged.file.absolutePath), null, false),
-                        TdApi.FormattedText(caption, emptyArray()),
+                        TdApi.InputDocument(
+                            TdApi.InputFileLocal(staged.file.absolutePath),
+                            inputThumbnail,
+                            false,
+                        ),
+                        formattedCaption,
                     ),
                 ),
             ) as? TdApi.Message
@@ -416,29 +445,26 @@ class TdlibTelegramGateway internal constructor(
             return@guarded integrityFailure("The remote document size no longer matches the stored reference")
         }
         val downloaded = session.downloadFile(file.id)
-        val path = downloaded.local?.path?.takeIf { it.isNotBlank() }
-            ?: return@guarded GatewayResult.Failure(
-                GatewayError(
-                    category = ErrorCategory.TRANSIENT_SERVICE,
-                    safeDetail = "Telegram did not provide a readable downloaded file",
-                ),
-            )
-        val candidate = File(path).canonicalFile
-        val filesRoot = storage.filesDirectory.canonicalFile
-        val insideSessionStorage = candidate.path == filesRoot.path ||
-            candidate.path.startsWith(filesRoot.path + File.separator)
-        if (!insideSessionStorage) {
-            return@guarded integrityFailure(
-                "Telegram returned a downloaded path outside FCG session storage",
-            )
+        val resolved = resolveDownloadedFile(downloaded, STAGE_DOWNLOAD_ORIGINAL)
+        val candidate = when (resolved) {
+            is ResolvedDownload.Approved -> resolved.file
+            is ResolvedDownload.Rejected -> return@guarded GatewayResult.Failure(resolved.error)
         }
-        if (!candidate.isFile) {
+        val localSize = try {
+            candidate.length()
+        } catch (_: Exception) {
             return@guarded GatewayResult.Failure(
                 GatewayError(
                     category = ErrorCategory.TRANSIENT_SERVICE,
-                    safeDetail = "Telegram did not provide a readable downloaded file",
+                    safeDetail = "The downloaded Telegram file could not be read",
                 ),
             )
+        }
+        if ((expectedSize != null && localSize != expectedSize) ||
+            (file.size > 0 && localSize != file.size) ||
+            (downloaded.size > 0 && localSize != downloaded.size)
+        ) {
+            return@guarded integrityFailure("The downloaded file size differs from Telegram's document metadata")
         }
         val digest = MessageDigest.getInstance("SHA-256")
         var total = 0L
@@ -476,6 +502,200 @@ class TdlibTelegramGateway internal constructor(
             String.format(Locale.ROOT, "%02x", byte.toInt() and 0xff)
         }
         GatewayResult.Success(DownloadReceipt(bytesWritten = total, sha256 = sha256))
+    }
+
+    override suspend fun downloadThumbnail(
+        reference: RemoteReference,
+        sink: OutputStream,
+        onProgress: (bytesTransferred: Long) -> Unit,
+    ): GatewayResult<ThumbnailReceipt> = guarded {
+        ensureConnected()
+        val chatId = parseChatId(reference.remotePeerId)
+        val messageId = parseMessageId(reference.remoteMessageId)
+        val message = try {
+            session.request(TdApi.GetMessage(chatId, messageId)) as? TdApi.Message
+        } catch (e: Throwable) {
+            if (TdlibErrors.isNotFound(e)) {
+                return@guarded GatewayResult.Failure(
+                    GatewayError(
+                        category = ErrorCategory.REMOTE_UNAVAILABLE,
+                        safeDetail = "The remote backup is no longer available",
+                    ),
+                )
+            }
+            throw e
+        } ?: return@guarded GatewayResult.Failure(
+            GatewayError(
+                category = ErrorCategory.REMOTE_UNAVAILABLE,
+                safeDetail = "The remote backup is no longer available",
+            ),
+        )
+        val document = message.content as? TdApi.MessageDocument
+            ?: return@guarded GatewayResult.Failure(
+                GatewayError(
+                    category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                    safeDetail = "The remote item has no downloadable preview",
+                ),
+            )
+        val storedFileReference = reference.remoteFileReference?.takeIf { it.isNotBlank() }
+            ?: return@guarded integrityFailure("The stored remote file reference is missing")
+        val originalFile = document.document.document
+        if (originalFile.id <= 0) {
+            return@guarded integrityFailure("The remote document has no valid Telegram file identifier")
+        }
+        if (originalFile.id.toString() != storedFileReference) {
+            return@guarded integrityFailure("The remote document file identifier no longer matches the stored reference")
+        }
+        val thumbnail = document.document.thumbnail
+        val thumbnailFile = thumbnail?.file
+        if (thumbnail == null || thumbnailFile == null || thumbnailFile.id <= 0) {
+            // Older or provider-generated items may carry only an inline minithumbnail. It is a
+            // separate small preview payload, never the original document, and can be returned
+            // without any TDLib file download.
+            val inline = document.document.minithumbnail
+            if (inline != null && inline.data.isNotEmpty() && inline.width > 0 && inline.height > 0) {
+                if (inline.data.size > MAX_THUMBNAIL_DOWNLOAD_BYTES) {
+                    return@guarded GatewayResult.Failure(
+                        GatewayError(
+                            category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                            safeDetail = "The remote preview exceeds FCG's preview size limit",
+                        ),
+                    )
+                }
+                sink.write(inline.data)
+                onProgress(inline.data.size.toLong())
+                return@guarded GatewayResult.Success(
+                    ThumbnailReceipt(
+                        bytesWritten = inline.data.size.toLong(),
+                        mimeType = sniffImageMime(inline.data) ?: "image/jpeg",
+                        width = inline.width,
+                        height = inline.height,
+                        sha256 = sha256Hex(inline.data),
+                    ),
+                )
+            }
+            return@guarded GatewayResult.Failure(
+                GatewayError(
+                    category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                    safeDetail = "The remote item has no downloadable preview",
+                ),
+            )
+        }
+        if (thumbnailFile.id == originalFile.id) {
+            return@guarded integrityFailure("The remote preview resolves to the original document")
+        }
+        if (thumbnailFile.size > MAX_THUMBNAIL_DOWNLOAD_BYTES) {
+            return@guarded GatewayResult.Failure(
+                GatewayError(
+                    category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                    safeDetail = "The remote preview exceeds FCG's preview size limit",
+                ),
+            )
+        }
+        val downloaded = try {
+            // Only the thumbnail file identifier is ever passed to TDLib's download API.
+            session.downloadFile(thumbnailFile.id)
+        } catch (e: Throwable) {
+            if (TdlibErrors.isNotFound(e)) {
+                return@guarded GatewayResult.Failure(
+                    GatewayError(
+                        category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                        safeDetail = "The remote preview is no longer available",
+                    ),
+                )
+            }
+            throw e
+        }
+        val resolved = resolveDownloadedFile(downloaded, STAGE_DOWNLOAD_THUMBNAIL)
+        val candidate = when (resolved) {
+            is ResolvedDownload.Approved -> resolved.file
+            is ResolvedDownload.Rejected -> return@guarded GatewayResult.Failure(resolved.error)
+        }
+        val localSize = try {
+            candidate.length()
+        } catch (_: Exception) {
+            return@guarded GatewayResult.Failure(
+                GatewayError(
+                    category = ErrorCategory.TRANSIENT_SERVICE,
+                    safeDetail = "The downloaded Telegram preview could not be read",
+                ),
+            )
+        }
+        if (localSize > MAX_THUMBNAIL_DOWNLOAD_BYTES) {
+            return@guarded GatewayResult.Failure(
+                GatewayError(
+                    category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                    safeDetail = "The remote preview exceeds FCG's preview size limit",
+                ),
+            )
+        }
+        if ((thumbnailFile.size > 0 && localSize != thumbnailFile.size) ||
+            (downloaded.size > 0 && localSize != downloaded.size)
+        ) {
+            return@guarded integrityFailure("The downloaded preview size differs from Telegram's thumbnail metadata")
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        var total = 0L
+        var tooLarge = false
+        try {
+            candidate.inputStream().use { input ->
+                val buffer = ByteArray(DOWNLOAD_BUFFER_SIZE)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    if (total + read > MAX_THUMBNAIL_DOWNLOAD_BYTES) {
+                        tooLarge = true
+                        break
+                    }
+                    sink.write(buffer, 0, read)
+                    digest.update(buffer, 0, read)
+                    total += read
+                    onProgress(total)
+                }
+            }
+        } catch (_: Exception) {
+            return@guarded GatewayResult.Failure(
+                GatewayError(
+                    category = ErrorCategory.TRANSIENT_SERVICE,
+                    safeDetail = "The downloaded Telegram preview could not be read",
+                ),
+            )
+        }
+        if (tooLarge) {
+            return@guarded GatewayResult.Failure(
+                GatewayError(
+                    category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                    safeDetail = "The remote preview exceeds FCG's preview size limit",
+                ),
+            )
+        }
+        if (thumbnailFile.size > 0 && total != thumbnailFile.size) {
+            return@guarded integrityFailure("The downloaded preview size differs from Telegram's thumbnail size")
+        }
+        if (downloaded.size > 0 && total != downloaded.size) {
+            return@guarded integrityFailure("The downloaded preview size differs from Telegram's file size")
+        }
+        if (total <= 0) {
+            return@guarded GatewayResult.Failure(
+                GatewayError(
+                    category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                    safeDetail = "The remote item has no downloadable preview",
+                ),
+            )
+        }
+        val sha256 = digest.digest().joinToString(separator = "") { byte ->
+            String.format(Locale.ROOT, "%02x", byte.toInt() and 0xff)
+        }
+        GatewayResult.Success(
+            ThumbnailReceipt(
+                bytesWritten = total,
+                mimeType = thumbnailFormatMime(thumbnail.format) ?: "image/jpeg",
+                width = thumbnail.width.takeIf { it > 0 },
+                height = thumbnail.height.takeIf { it > 0 },
+                sha256 = sha256,
+            ),
+        )
     }
 
     override suspend fun enumerateDestination(
@@ -1135,9 +1355,121 @@ class TdlibTelegramGateway internal constructor(
                 sizeBytes = size,
                 uploadedAtMillis = message.date.toLong() * 1_000L,
                 remoteAvailable = true,
+                thumbnail = thumbnailInfoFor(document.document),
             )
         }
         return items
+    }
+
+    private sealed interface ResolvedDownload {
+        data class Approved(val file: File) : ResolvedDownload
+        data class Rejected(val error: GatewayError) : ResolvedDownload
+    }
+
+    /**
+     * Validates TDLib's returned local path with the shared strict policy. A completed local
+     * location outside FCG's app-private TDLib roots is never read.
+     */
+    private fun resolveDownloadedFile(downloaded: TdApi.File, stage: String): ResolvedDownload {
+        val local = downloaded.local
+        if (local?.isDownloadingCompleted != true) {
+            TdlibDiagnostics.download(logger, stage, "path_rejected", "INCOMPLETE")
+            return ResolvedDownload.Rejected(
+                GatewayError(
+                    category = ErrorCategory.INTEGRITY_MISMATCH,
+                    safeDetail = "Telegram reported an incomplete download",
+                ),
+            )
+        }
+        val rawPath = local.path
+        return when (val resolved = session.resolveApprovedDownload(rawPath)) {
+            is TdlibResolvedPath.Approved -> ResolvedDownload.Approved(resolved.file)
+            is TdlibResolvedPath.Rejected -> {
+                TdlibDiagnostics.download(logger, stage, "path_rejected", resolved.reason.name)
+                when (resolved.reason) {
+                    TdlibPathRejection.BLANK,
+                    TdlibPathRejection.MISSING,
+                    -> ResolvedDownload.Rejected(
+                        GatewayError(
+                            category = ErrorCategory.TRANSIENT_SERVICE,
+                            safeDetail = "Telegram did not provide a readable downloaded file",
+                        ),
+                    )
+                    TdlibPathRejection.NOT_REGULAR_FILE -> ResolvedDownload.Rejected(
+                        GatewayError(
+                            category = ErrorCategory.INTEGRITY_MISMATCH,
+                            safeDetail = "Telegram returned a downloaded path that is not a regular file",
+                        ),
+                    )
+                    TdlibPathRejection.OUTSIDE_APP_STORAGE -> ResolvedDownload.Rejected(
+                        GatewayError(
+                            category = ErrorCategory.INTEGRITY_MISMATCH,
+                            safeDetail = "Telegram returned a downloaded path outside FCG session storage",
+                        ),
+                    )
+                    TdlibPathRejection.SYMLINK,
+                    TdlibPathRejection.TRAVERSAL,
+                    TdlibPathRejection.NOT_ABSOLUTE,
+                    -> ResolvedDownload.Rejected(
+                        GatewayError(
+                            category = ErrorCategory.INTEGRITY_MISMATCH,
+                            safeDetail = "Telegram returned an invalid downloaded path for FCG session storage",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun thumbnailInfoFor(document: TdApi.Document): RemoteThumbnailInfo? {
+        val inline = document.minithumbnail
+        val hasInlinePreview = inline != null &&
+            inline.data.isNotEmpty() &&
+            inline.width > 0 &&
+            inline.height > 0
+        val thumbnail = document.thumbnail
+        val file = thumbnail?.file
+        val downloadable = file != null && file.id > 0
+        if (!downloadable && !hasInlinePreview) return null
+        val width = thumbnail?.width?.takeIf { it > 0 } ?: inline?.width?.takeIf { it > 0 }
+        val height = thumbnail?.height?.takeIf { it > 0 } ?: inline?.height?.takeIf { it > 0 }
+        return RemoteThumbnailInfo(
+            width = width,
+            height = height,
+            mimeType = thumbnail?.format?.let(::thumbnailFormatMime),
+            sizeBytes = file?.size?.takeIf { it > 0 },
+            downloadable = downloadable,
+            hasInlinePreview = hasInlinePreview,
+        )
+    }
+
+    private fun sniffImageMime(bytes: ByteArray): String? {
+        fun startsWith(prefix: ByteArray): Boolean =
+            bytes.size >= prefix.size && prefix.indices.all { bytes[it] == prefix[it] }
+        return when {
+            startsWith(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())) -> "image/jpeg"
+            bytes.size >= 12 &&
+                startsWith("RIFF".toByteArray(Charsets.US_ASCII)) &&
+                bytes.copyOfRange(8, 12).contentEquals("WEBP".toByteArray(Charsets.US_ASCII)) -> "image/webp"
+            startsWith(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)) -> "image/png"
+            startsWith("GIF8".toByteArray(Charsets.US_ASCII)) -> "image/gif"
+            else -> null
+        }
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString(separator = "") { byte ->
+            String.format(Locale.ROOT, "%02x", byte.toInt() and 0xff)
+        }
+    }
+
+    private fun thumbnailFormatMime(format: TdApi.ThumbnailFormat): String? = when (format) {
+        is TdApi.ThumbnailFormatJpeg -> "image/jpeg"
+        is TdApi.ThumbnailFormatWebp -> "image/webp"
+        is TdApi.ThumbnailFormatPng -> "image/png"
+        is TdApi.ThumbnailFormatGif -> "image/gif"
+        else -> null
     }
 
     private fun authFailure(detail: String): GatewayResult<AuthStatus> =
@@ -1269,6 +1601,9 @@ class TdlibTelegramGateway internal constructor(
         const val MAX_RECONCILE_HISTORY_PAGES = 20
         const val MAX_RECONCILE_TOPIC_ATTEMPTS = 20
         const val DOWNLOAD_BUFFER_SIZE = 64 * 1024
+        const val MAX_THUMBNAIL_DOWNLOAD_BYTES = 512L * 1024L
+        const val STAGE_DOWNLOAD_ORIGINAL = "download_original"
+        const val STAGE_DOWNLOAD_THUMBNAIL = "download_thumbnail"
         val MAX_STANDARD_FILE_BYTES: Long = 2_000L * 1024L * 1024L
         val MAX_PREMIUM_FILE_BYTES: Long = 4_000L * 1024L * 1024L
     }

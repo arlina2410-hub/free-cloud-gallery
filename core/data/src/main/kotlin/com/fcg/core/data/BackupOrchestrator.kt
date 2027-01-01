@@ -15,7 +15,10 @@ import com.fcg.core.model.IntegrityVerifier
 import com.fcg.core.model.LocalContentAccess
 import com.fcg.core.model.LocalMediaItem
 import com.fcg.core.model.NetworkPolicyEvaluator
+import com.fcg.core.model.NoPreviewThumbnailGenerator
 import com.fcg.core.model.PreflightOutcome
+import com.fcg.core.model.PreviewThumbnail
+import com.fcg.core.model.PreviewThumbnailGenerator
 import com.fcg.core.model.RemoteBackupRecord
 import com.fcg.core.model.RemoteBackupStatus
 import com.fcg.core.model.RemoteFileMetadata
@@ -77,6 +80,7 @@ class BackupOrchestrator(
     private val retryPolicyConfig: RetryPolicyConfig = RetryPolicyConfig(),
     private val leaseDurationMillis: Long = 10 * 60 * 1000L,
     private val logger: SafeLogger? = null,
+    private val previewThumbnailGenerator: PreviewThumbnailGenerator = NoPreviewThumbnailGenerator,
 ) {
     private val workDao = database.workDao()
     private val backupDao = database.remoteBackupDao()
@@ -284,6 +288,7 @@ class BackupOrchestrator(
             is GatewayResult.Success -> reconcile.value
         }
         if (receipt == null) {
+            val preview = generatePreviewThumbnail(updatedLocal)
             val request = RemoteUploadRequest(
                 destinationId = destinationId,
                 destinationPeerId = destination.remotePeerId,
@@ -296,6 +301,7 @@ class BackupOrchestrator(
                 content = ContentStreamProvider {
                     contentAccess.openStream(updatedLocal) ?: throw LocalStreamUnavailableException()
                 },
+                thumbnail = preview,
             )
             when (val upload = gateway.uploadOriginal(request)) {
                 is GatewayResult.Failure -> {
@@ -383,6 +389,23 @@ class BackupOrchestrator(
             }
         }
         return true
+    }
+
+    /**
+     * Generates an optional bounded preview for image originals. The generator only reads the
+     * original; any failure or non-image content simply skips the preview and never blocks or
+     * alters the original upload.
+     */
+    private suspend fun generatePreviewThumbnail(item: LocalMediaItem): PreviewThumbnail? {
+        return try {
+            previewThumbnailGenerator.generate(item.mimeType) {
+                contentAccess.openStream(item)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun processRestore(leased: WorkItem): Boolean {

@@ -19,6 +19,9 @@ import com.fcg.core.model.LocalSourceKind
 import com.fcg.core.model.MediaPermissionState
 import com.fcg.core.model.NetworkPolicy
 import com.fcg.core.model.NetworkState
+import com.fcg.core.model.NoPreviewThumbnailGenerator
+import com.fcg.core.model.PreviewThumbnail
+import com.fcg.core.model.PreviewThumbnailGenerator
 import com.fcg.core.model.RemoteBackupId
 import com.fcg.core.model.RemoteBackupStatus
 import com.fcg.core.model.RemoteReference
@@ -63,6 +66,7 @@ class CoreDataIntegrationTest {
         pageSize: Int = 50,
         registerDestination: Boolean = true,
         maxUploadBytes: Long = 10_000_000,
+        previewThumbnailGenerator: PreviewThumbnailGenerator = NoPreviewThumbnailGenerator,
     ) {
         val clock = MutableClock()
         val conditions = MutableDeviceConditions()
@@ -83,7 +87,15 @@ class CoreDataIntegrationTest {
         val restoreHistory = RestoreHistoryRepository(db)
         val archiveRepo = ArchiveScanRepository(db)
         val coordinator = BackupCoordinator(content, queueRepo, localRepo, destinationRepo, ruleRepo, clock)
-        val orchestrator = BackupOrchestrator(db, gateway, content, conditions, clock, queueRepo)
+        val orchestrator = BackupOrchestrator(
+            db,
+            gateway,
+            content,
+            conditions,
+            clock,
+            queueRepo,
+            previewThumbnailGenerator = previewThumbnailGenerator,
+        )
         val archiveService = ArchiveReconstructionService(db, gateway, clock)
         val remoteDeleteService = RemoteDeleteService(db, gateway, clock)
 
@@ -2359,5 +2371,87 @@ class CoreDataIntegrationTest {
         assertThat(confirmed.single().id).isEqualTo(reissued.work.newRemoteBackupId)
         assertThat(confirmed.single().originalSha256).isEqualTo(sha256(bytes))
         assertThat(f.localRepo.getById(local.id)).isNotNull()
+    }
+
+    @Test
+    fun uploadSendsBoundedPreviewSeparatelyAndNeverAltersOriginalOrArchiveDiscovery() = runTest {
+        val preview = PreviewThumbnail(
+            bytes = "small preview jpeg".toByteArray(),
+            mimeType = PreviewThumbnail.MIME_JPEG,
+            width = 64,
+            height = 48,
+        )
+        var generatorMime: String? = null
+        var generatorReadBytes = -1
+        val generator = PreviewThumbnailGenerator { mimeType, openOriginal ->
+            generatorMime = mimeType
+            generatorReadBytes = openOriginal()?.use { it.readBytes() }?.size ?: -1
+            preview
+        }
+        val f = Fixture(previewThumbnailGenerator = generator)
+        val bytes = "original full-resolution photo bytes".toByteArray()
+        val local = testLocalItem(id = "local-preview", name = "photo.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        val dest = f.setupDestination()
+
+        val enqueued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = dest.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        f.orchestrator.pump()
+
+        assertThat(f.queueRepo.getById(enqueued.work.id)!!.state).isEqualTo(WorkState.CONFIRMED)
+        val backup = f.remoteRepo.getConfirmed().single()
+        assertThat(generatorMime).isEqualTo("image/jpeg")
+        assertThat(generatorReadBytes).isEqualTo(bytes.size)
+        assertThat(f.gateway.storedBytesFor(backup.remoteReference)).isEqualTo(bytes)
+        assertThat(f.gateway.storedThumbnailBytesFor(backup.remoteReference)).isEqualTo(preview.bytes)
+        assertThat(f.content.files[local.id.value]!!.bytes).isEqualTo(bytes)
+
+        val page = (f.gateway.enumerateDestination(dest.id) as GatewayResult.Success).value
+        val item = page.items.single()
+        assertThat(item.marker).isNotNull()
+        assertThat(item.reference).isEqualTo(backup.remoteReference)
+        assertThat(item.thumbnail).isNotNull()
+        assertThat(item.thumbnail!!.downloadable).isTrue()
+        assertThat(item.thumbnail!!.width).isEqualTo(64)
+        assertThat(item.thumbnail!!.height).isEqualTo(48)
+        assertThat(item.thumbnail!!.mimeType).isEqualTo(PreviewThumbnail.MIME_JPEG)
+        assertThat(item.sizeBytes).isEqualTo(bytes.size.toLong())
+    }
+
+    @Test
+    fun previewGenerationFailureAndNonImageContentNeverBlockOrAlterOriginalUpload() = runTest {
+        var calls = 0
+        val failingGenerator = PreviewThumbnailGenerator { _, openOriginal ->
+            calls++
+            openOriginal()?.use { it.readBytes() }
+            throw IllegalStateException("decoder unavailable")
+        }
+        val f = Fixture(previewThumbnailGenerator = failingGenerator)
+        val bytes = "original remains byte-identical".toByteArray()
+        val local = testLocalItem(id = "local-no-preview", name = "photo.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        val dest = f.setupDestination()
+
+        val enqueued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = dest.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        f.orchestrator.pump()
+
+        assertThat(calls).isEqualTo(1)
+        assertThat(f.queueRepo.getById(enqueued.work.id)!!.state).isEqualTo(WorkState.CONFIRMED)
+        val backup = f.remoteRepo.getConfirmed().single()
+        assertThat(f.gateway.storedBytesFor(backup.remoteReference)).isEqualTo(bytes)
+        assertThat(f.gateway.storedThumbnailBytesFor(backup.remoteReference)).isNull()
+        assertThat(f.content.files[local.id.value]!!.bytes).isEqualTo(bytes)
+        val page = (f.gateway.enumerateDestination(dest.id) as GatewayResult.Success).value
+        assertThat(page.items.single().marker).isNotNull()
+        assertThat(page.items.single().thumbnail).isNull()
     }
 }

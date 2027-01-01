@@ -41,7 +41,13 @@ internal class TdlibSession(
     private val clientFactory: TdlibClientFactory,
     private val logger: SafeLogger? = null,
     private val secureRandom: SecureRandom = SecureRandom(),
+    private val downloadTimeoutMillis: Long = DEFAULT_DOWNLOAD_TIMEOUT_MILLIS,
+    private val downloadPollIntervalMillis: Long = FILE_POLL_INTERVAL_MILLIS,
 ) {
+    init {
+        require(downloadTimeoutMillis > 0) { "downloadTimeoutMillis must be positive" }
+        require(downloadPollIntervalMillis > 0) { "downloadPollIntervalMillis must be positive" }
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
     private val configureMutex = Mutex()
@@ -63,6 +69,12 @@ internal class TdlibSession(
     private val chats = ConcurrentHashMap<Long, TdApi.Chat>()
     private val supergroups = ConcurrentHashMap<Long, TdApi.Supergroup>()
     private val savedTopics = ConcurrentHashMap<Long, TdApi.SavedMessagesTopic>()
+
+    internal val approvedRoots = TdlibApprovedFileRoots(
+        storage.filesDirectory,
+        storage.databaseDirectory,
+        staleDirectories = listOf(storage.stagingDirectory),
+    )
 
     private val sendLock = Any()
     private val pendingSends = HashMap<Long, CompletableDeferred<SendOutcome>>()
@@ -348,20 +360,82 @@ internal class TdlibSession(
         return savedTopics.values.sortedByDescending { it.order }
     }
 
-    suspend fun downloadFile(fileId: Int, timeoutMillis: Long = DOWNLOAD_TIMEOUT_MILLIS): TdApi.File {
+    fun resolveApprovedDownload(rawPath: String?): TdlibResolvedPath = approvedRoots.resolve(rawPath)
+
+    suspend fun downloadFile(fileId: Int, timeoutMillis: Long = downloadTimeoutMillis): TdApi.File {
         val initial = request(TdApi.GetFile(fileId)) as? TdApi.File
             ?: throw TdlibUnavailableException("Telegram file metadata is unavailable")
-        if (initial.local?.isDownloadingCompleted == true) return initial
-        request(TdApi.DownloadFile(fileId, DOWNLOAD_PRIORITY, 0, 0, false))
-        return withTimeout<TdApi.File>(timeoutMillis) {
+        if (initial.local?.isDownloadingCompleted == true) {
+            when (val resolved = approvedRoots.resolve(initial.local?.path)) {
+                is TdlibResolvedPath.Approved -> return initial
+                is TdlibResolvedPath.Rejected -> {
+                    TdlibDiagnostics.download(
+                        logger,
+                        "download_file",
+                        "local_path_rejected",
+                        resolved.reason.name,
+                    )
+                    if (!isRecoverableRejectedPath(initial, resolved.reason)) return initial
+                }
+            }
+        }
+        // A completed local location can be stale (for example TDLib's upload staging file was
+        // removed after sending) or missing from FCG's approved storage roots. Ask TDLib to
+        // download again; TDLib rechecks the local location asynchronously and re-fetches from the
+        // server when the stale file is missing. While TDLib still reports a recoverable stale
+        // path, keep polling within the bounded timeout; a clearly unsafe path is returned at once
+        // so the gateway rejects it.
+        val response = request(TdApi.DownloadFile(fileId, DOWNLOAD_PRIORITY, 0, 0, false))
+        if (response is TdApi.File && response.local?.isDownloadingCompleted == true) {
+            when (val resolved = approvedRoots.resolve(response.local?.path)) {
+                is TdlibResolvedPath.Approved -> return response
+                is TdlibResolvedPath.Rejected -> {
+                    TdlibDiagnostics.download(
+                        logger,
+                        "download_file",
+                        "local_path_rejected",
+                        resolved.reason.name,
+                    )
+                    if (!isRecoverableRejectedPath(response, resolved.reason)) return response
+                }
+            }
+        }
+        var lastCompleted: TdApi.File? = null
+        val completed = withTimeoutOrNull<TdApi.File>(timeoutMillis) {
             while (true) {
                 val current = request(TdApi.GetFile(fileId)) as? TdApi.File
                     ?: throw TdlibUnavailableException("Telegram file metadata is unavailable")
-                if (current.local?.isDownloadingCompleted == true) return@withTimeout current
-                delay(FILE_POLL_INTERVAL_MILLIS)
+                if (current.local?.isDownloadingCompleted == true) {
+                    when (val resolved = approvedRoots.resolve(current.local?.path)) {
+                        is TdlibResolvedPath.Approved -> return@withTimeoutOrNull current
+                        is TdlibResolvedPath.Rejected -> {
+                            lastCompleted = current
+                            if (!isRecoverableRejectedPath(current, resolved.reason)) {
+                                return@withTimeoutOrNull current
+                            }
+                        }
+                    }
+                }
+                delay(downloadPollIntervalMillis)
             }
             @Suppress("UNREACHABLE_CODE")
             throw TdlibTimeoutException("Telegram download did not complete")
+        }
+        return completed ?: lastCompleted ?: throw TdlibTimeoutException("Telegram download did not complete")
+    }
+
+    private fun isRecoverableRejectedPath(file: TdApi.File, reason: TdlibPathRejection): Boolean {
+        val rawPath = file.local?.path
+        return when (reason) {
+            TdlibPathRejection.MISSING,
+            TdlibPathRejection.BLANK,
+            -> true
+            TdlibPathRejection.OUTSIDE_APP_STORAGE -> approvedRoots.isInsideStaleDirectory(rawPath)
+            TdlibPathRejection.NOT_ABSOLUTE,
+            TdlibPathRejection.TRAVERSAL,
+            TdlibPathRejection.SYMLINK,
+            TdlibPathRejection.NOT_REGULAR_FILE,
+            -> false
         }
     }
 
@@ -620,7 +694,7 @@ internal class TdlibSession(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val DB_KEY_ALIAS = "tdlib_database_key_v1"
         const val DB_KEY_BYTES = 32
         const val LOAD_CHATS_PAGE_SIZE = 100
@@ -630,7 +704,7 @@ internal class TdlibSession(
         const val MAX_TOPIC_LOAD_PAGES = 50
         const val DOWNLOAD_PRIORITY = 1
         const val FILE_POLL_INTERVAL_MILLIS = 500L
-        const val DOWNLOAD_TIMEOUT_MILLIS = 60L * 60L * 1_000L
+        const val DEFAULT_DOWNLOAD_TIMEOUT_MILLIS = 60L * 60L * 1_000L
         const val SEND_TIMEOUT_MILLIS = 60L * 60L * 1_000L
         const val CLOSE_TIMEOUT_MILLIS = 10_000L
         const val PARAMETERS_TIMEOUT_MILLIS = 10_000L
