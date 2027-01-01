@@ -248,7 +248,7 @@ fun PhotoViewerScreen(
                         onClick = callbacks.onCloseViewer,
                         modifier = Modifier.size(FcgDimens.touchTarget),
                     ) {
-                        Icon(FcgIcons.Back, contentDescription = "Back to gallery")
+                        Icon(FcgIcons.ArrowBack, contentDescription = "Back to gallery")
                     }
                     Column(modifier = Modifier.weight(1f).padding(horizontal = FcgDimens.xxs)) {
                         Text(
@@ -279,7 +279,7 @@ fun PhotoViewerScreen(
                         modifier = Modifier.size(FcgDimens.touchTarget),
                     ) {
                         Icon(
-                            imageVector = if (hidden) FcgIcons.Eye else FcgIcons.EyeOff,
+                            imageVector = if (hidden) FcgIcons.Visibility else FcgIcons.VisibilityOff,
                             contentDescription = if (hidden) "Unhide photo" else "Hide photo",
                         )
                     }
@@ -348,7 +348,7 @@ fun PhotoViewerScreen(
                             onClick = currentZoom::zoomIn,
                         )
                         ViewerControlButton(
-                            icon = FcgIcons.ZoomReset,
+                            icon = FcgIcons.SettingsBackupRestore,
                             description = "Reset zoom",
                             enabled = currentUsable && currentZoom.isZoomed,
                             onClick = currentZoom::reset,
@@ -420,12 +420,12 @@ private fun ZoomablePhotoPage(
                 message = "Allow photo and video access to open this photo. Nothing is uploaded.",
             )
             item.accessState != LocalAccessState.ACCESSIBLE -> ViewerStatusPlaceholder(
-                icon = FcgIcons.Unavailable,
+                icon = FcgIcons.Image,
                 title = "File is no longer accessible",
                 message = "${GalleryFormatting.accessLabel(item.accessState)}. Return to the gallery and refresh to check again.",
             )
             item.contentUri.isNullOrBlank() -> ViewerStatusPlaceholder(
-                icon = FcgIcons.Unavailable,
+                icon = FcgIcons.Image,
                 title = "Photo unavailable",
                 message = "This item has no readable local location. The original file was not changed.",
             )
@@ -501,7 +501,7 @@ private fun ZoomablePhotoPage(
                     },
                     error = {
                         ViewerStatusPlaceholder(
-                            icon = FcgIcons.Unavailable,
+                            icon = FcgIcons.Image,
                             title = "Photo couldn't be displayed",
                             message = "The file may be corrupt or use an unsupported format. The original file was not changed.",
                             actionLabel = "Retry",

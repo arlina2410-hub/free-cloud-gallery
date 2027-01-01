@@ -4,6 +4,10 @@ import com.fcg.core.model.DestinationKind
 import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.RemoteReference
 import com.fcg.core.model.Sha256
+import com.fcg.core.security.AesGcmSecretStore
+import com.fcg.core.security.InMemoryEncryptedBlobBackend
+import com.fcg.core.security.SecretStoreException
+import com.fcg.core.security.SecretStoreFailure
 import com.fcg.core.telegramapi.AuthFlowState
 import com.fcg.core.telegramapi.AuthUnavailableReason
 import com.fcg.core.telegramapi.ContentStreamProvider
@@ -22,6 +26,7 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.InvalidAlgorithmParameterException
 
 class TdlibTelegramGatewayTest {
     private val harness = TdlibTestHarness()
@@ -813,5 +818,71 @@ class TdlibTelegramGatewayTest {
         assertEquals(AuthFlowState.UNAVAILABLE, status.state)
         assertEquals(AuthUnavailableReason.PREMIUM_PURCHASE_REQUIRED, status.unavailableReason)
         assertTrue(status.safeDetail.orEmpty().contains("Premium"))
+    }
+
+    @Test
+    fun `beginAuthorization prepares TDLib for phone number auth without sending a phone request`() = runBlocking {
+        harness.factory.responder = { function ->
+            when (function) {
+                is TdApi.GetAuthorizationState -> {
+                    if (harness.client.sent<TdApi.SetTdlibParameters>().isEmpty()) {
+                        TdApi.AuthorizationStateWaitTdlibParameters()
+                    } else {
+                        TdApi.AuthorizationStateWaitPhoneNumber()
+                    }
+                }
+                else -> TdApi.Ok()
+            }
+        }
+        val status = harness.gateway.beginAuthorization().success()
+        assertEquals(AuthFlowState.WAITING_PHONE_NUMBER, status.state)
+        assertTrue(harness.secretStore.hasSecret("tdlib_database_key_v1"))
+        val parameters = harness.client.sent<TdApi.SetTdlibParameters>().single()
+        assertEquals(32, parameters.databaseEncryptionKey.size)
+        assertEquals(harness.storage.databaseDirectory.absolutePath, parameters.databaseDirectory)
+        assertTrue(harness.client.sent<TdApi.SetAuthenticationPhoneNumber>().isEmpty())
+        assertEquals(2, harness.client.sent<TdApi.GetAuthorizationState>().size)
+    }
+
+    @Test
+    fun `secure storage setup failure blocks TDLib configuration with redacted diagnostic`() = runBlocking {
+        val failingStore = AesGcmSecretStore(
+            keyProvider = {
+                throw SecretStoreException(
+                    SecretStoreFailure.ENCRYPTION_FAILED,
+                    "Secret encryption failed",
+                    InvalidAlgorithmParameterException(
+                        "Caller-provided IV not permitted; token=synthetic-token at /data/user/0/com.fcg.app/files/secure",
+                    ),
+                )
+            },
+            backend = InMemoryEncryptedBlobBackend(),
+        )
+        val gateway = TdlibTelegramGateway(
+            harness.credentials,
+            harness.storage,
+            failingStore,
+            harness.factory,
+        )
+        try {
+            harness.factory.responder = { function ->
+                when (function) {
+                    is TdApi.GetAuthorizationState -> TdApi.AuthorizationStateWaitTdlibParameters()
+                    else -> TdApi.Ok()
+                }
+            }
+            val failure = gateway.beginAuthorization().failure()
+            assertEquals(ErrorCategory.AUTH_REQUIRED, failure.category)
+            val detail = failure.safeDetail.orEmpty()
+            assertTrue(detail.contains("Secure Telegram session storage is unavailable"))
+            assertTrue(detail.contains("Secure Telegram session key could not be stored"))
+            assertTrue(detail.contains("Secret encryption failed"))
+            assertTrue(detail.contains("InvalidAlgorithmParameterException"))
+            assertFalse(detail.contains("synthetic-token"))
+            assertFalse(detail.contains("/data/user/0"))
+            assertTrue(harness.client.sent<TdApi.SetTdlibParameters>().isEmpty())
+        } finally {
+            gateway.close()
+        }
     }
 }

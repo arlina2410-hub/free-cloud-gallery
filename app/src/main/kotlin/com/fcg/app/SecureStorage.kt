@@ -8,51 +8,129 @@ import com.fcg.core.security.EncryptedBlobBackend
 import com.fcg.core.security.KeyProvider
 import com.fcg.core.security.LocalAuthProvider
 import com.fcg.core.security.SecretStoreException
+import com.fcg.core.security.SecretStoreFailure
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.security.Key
 import java.security.KeyStore
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+
+internal interface AndroidKeystoreAccess {
+    fun loadExisting(alias: String): Key?
+    fun generateKey(spec: KeyGenParameterSpec): SecretKey
+}
+
+private object SystemAndroidKeystoreAccess : AndroidKeystoreAccess {
+    override fun loadExisting(alias: String): Key? {
+        val keyStore = try {
+            KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        } catch (e: Exception) {
+            throw SecretStoreException(
+                SecretStoreFailure.KEYSTORE_UNAVAILABLE,
+                "Android Keystore is unavailable",
+                e,
+            )
+        }
+        return try {
+            keyStore.getKey(alias, null)
+        } catch (e: Exception) {
+            throw SecretStoreException(
+                SecretStoreFailure.KEY_LOAD_FAILED,
+                "Stored secret key could not be loaded",
+                e,
+            )
+        }
+    }
+
+    override fun generateKey(spec: KeyGenParameterSpec): SecretKey = try {
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        generator.init(spec)
+        generator.generateKey()
+    } catch (e: Exception) {
+        throw SecretStoreException(
+            SecretStoreFailure.KEY_CREATE_FAILED,
+            "Secret key could not be created",
+            e,
+        )
+    }
+
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+}
+
+internal fun buildAndroidKeystoreKeySpec(alias: String): KeyGenParameterSpec =
+    KeyGenParameterSpec.Builder(
+        alias,
+        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+    )
+        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+        .setKeySize(256)
+        // Android Keystore must generate each AES-GCM IV via Cipher.getIV(); caller-supplied IVs
+        // are rejected for randomized encryption keys, which is the secure default.
+        .setRandomizedEncryptionRequired(true)
+        .build()
 
 /**
  * Supplies a non-exportable AES-256 key from the Android Keystore. The key never leaves the
  * keystore and is never serialized into FCG's database, files, logs or backups.
  */
-class AndroidKeystoreKeyProvider(
-    private val alias: String = DEFAULT_ALIAS,
+class AndroidKeystoreKeyProvider internal constructor(
+    private val alias: String,
+    private val access: AndroidKeystoreAccess,
 ) : KeyProvider {
+    constructor(alias: String = DEFAULT_ALIAS) : this(alias, SystemAndroidKeystoreAccess)
+
     @Synchronized
     override fun key(): SecretKey {
-        val keyStore = try {
-            KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        } catch (e: Exception) {
-            throw SecretStoreException("Android Keystore is unavailable", e)
-        }
         val existing = try {
-            keyStore.getKey(alias, null)
+            access.loadExisting(alias)
+        } catch (e: SecretStoreException) {
+            throw e
         } catch (e: Exception) {
-            throw SecretStoreException("Stored secret key could not be loaded", e)
-        }
-        if (existing is SecretKey) return existing
-        return try {
-            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-            val spec = KeyGenParameterSpec.Builder(
-                alias,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            throw SecretStoreException(
+                SecretStoreFailure.KEY_LOAD_FAILED,
+                "Stored secret key could not be loaded",
+                e,
             )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-            generator.init(spec)
-            generator.generateKey()
-        } catch (e: Exception) {
-            throw SecretStoreException("Secret key could not be created", e)
         }
+        if (existing != null) {
+            if (existing !is SecretKey) {
+                throw SecretStoreException(
+                    SecretStoreFailure.KEY_INVALID_TYPE,
+                    "Stored Android Keystore entry is not a secret key",
+                )
+            }
+            if (!existing.algorithm.equals(KeyProperties.KEY_ALGORITHM_AES, ignoreCase = true)) {
+                throw SecretStoreException(
+                    SecretStoreFailure.KEY_INVALID_TYPE,
+                    "Stored Android Keystore key is not an AES key",
+                )
+            }
+            return existing
+        }
+        val generated = try {
+            access.generateKey(buildAndroidKeystoreKeySpec(alias))
+        } catch (e: SecretStoreException) {
+            throw e
+        } catch (e: Exception) {
+            throw SecretStoreException(
+                SecretStoreFailure.KEY_CREATE_FAILED,
+                "Secret key could not be created",
+                e,
+            )
+        }
+        if (!generated.algorithm.equals(KeyProperties.KEY_ALGORITHM_AES, ignoreCase = true)) {
+            throw SecretStoreException(
+                SecretStoreFailure.KEY_INVALID_TYPE,
+                "Created Android Keystore key is not an AES key",
+            )
+        }
+        return generated
     }
 
     companion object {
-        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val DEFAULT_ALIAS = "fcg_secret_key_v1"
     }
 }
@@ -70,22 +148,41 @@ class FileEncryptedBlobBackend(private val directory: File) : EncryptedBlobBacke
             AtomicFile(file).openRead().use { it.readBytes() }
         } catch (_: FileNotFoundException) {
             null
+        } catch (e: Exception) {
+            throw SecretStoreException(
+                SecretStoreFailure.STORAGE_READ_FAILED,
+                "Encrypted secret could not be read",
+                e,
+            )
         }
     }
 
     override fun write(alias: String, envelope: ByteArray) {
-        val file = fileFor(alias) ?: throw SecretStoreException("Invalid secret alias")
-        if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory) {
-            throw SecretStoreException("Secret storage directory is unavailable")
+        val file = fileFor(alias) ?: throw SecretStoreException(
+            SecretStoreFailure.INVALID_ALIAS,
+            "Invalid secret alias",
+        )
+        if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
+            throw SecretStoreException(
+                SecretStoreFailure.STORAGE_DIRECTORY_UNAVAILABLE,
+                "Secret storage directory is unavailable",
+            )
         }
         val atomic = AtomicFile(file)
-        val output = atomic.startWrite()
+        var output: FileOutputStream? = null
         try {
+            output = atomic.startWrite()
             output.write(envelope)
             atomic.finishWrite(output)
         } catch (e: Exception) {
-            atomic.failWrite(output)
-            throw SecretStoreException("Encrypted secret could not be written", e)
+            if (output != null) {
+                atomic.failWrite(output)
+            }
+            throw SecretStoreException(
+                SecretStoreFailure.STORAGE_WRITE_FAILED,
+                "Encrypted secret could not be written",
+                e,
+            )
         }
     }
 

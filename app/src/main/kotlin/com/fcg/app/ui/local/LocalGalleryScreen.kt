@@ -94,9 +94,7 @@ fun LocalGalleryScreen(
         val horizontal = if (expanded) FcgDimens.screenPaddingExpanded else FcgDimens.screenPaddingCompact
         val columns = GalleryLayout.columnsFor(widthDp, gridLevel)
         val gutter = if (expanded) FcgDimens.gridGutterExpanded else FcgDimens.gridGutterCompact
-        val showSearchRow = !state.selectionMode &&
-            state.viewMode == GalleryViewMode.TIMELINE &&
-            (showSearch || state.filters.search.isNotEmpty())
+        val showSearchRow = !state.selectionMode && (showSearch || state.filters.search.isNotEmpty())
 
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -163,18 +161,16 @@ fun LocalGalleryScreen(
                         callbacks = callbacks,
                         horizontal = horizontal,
                     )
-                    if (state.viewMode == GalleryViewMode.TIMELINE) {
-                        CategoryChipsRow(
-                            selected = state.filters.category,
-                            onSelect = callbacks.onSelectCategory,
-                            horizontal = horizontal,
-                        )
-                        ActiveFilterChipsRow(
-                            state = state,
-                            callbacks = callbacks,
-                            horizontal = horizontal,
-                        )
-                    }
+                    CategoryChipsRow(
+                        selected = state.filters.category,
+                        onSelect = callbacks.onSelectCategory,
+                        horizontal = horizontal,
+                    )
+                    ActiveFilterChipsRow(
+                        state = state,
+                        callbacks = callbacks,
+                        horizontal = horizontal,
+                    )
                 }
 
                 BannersColumn(
@@ -193,20 +189,6 @@ fun LocalGalleryScreen(
                             onRefresh = callbacks.onRefresh,
                             onClearFilters = callbacks.onClearFilters,
                             onExitHiddenMode = callbacks.onExitHiddenMode,
-                        )
-                    } else if (state.viewMode == GalleryViewMode.ALBUMS && !state.isHiddenMode) {
-                        AlbumGrid(
-                            folders = state.folders,
-                            columns = columns,
-                            onSelectFolder = { folder ->
-                                val folderId = folder.folderId
-                                if (folderId == null) {
-                                    callbacks.onSetUnknownFolderFilter()
-                                } else {
-                                    callbacks.onSetFolderFilter(folderId, folder.folderName)
-                                }
-                            },
-                            onRefresh = callbacks.onRefresh,
                         )
                     } else {
                         TimelineGrid(
@@ -293,7 +275,6 @@ private fun GalleryTopBar(
     onOpenFilter: () -> Unit,
 ) {
     val colors = FcgTheme.colors
-    val albumsMode = state.viewMode == GalleryViewMode.ALBUMS && !state.isHiddenMode
     Surface(color = colors.surface, contentColor = colors.onSurface) {
         Row(
             modifier = Modifier
@@ -304,7 +285,7 @@ private fun GalleryTopBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (state.isHiddenMode) "Hidden items" else "Local Gallery",
+                text = if (state.isHiddenMode) "Hidden items" else "Photos",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.onSurface,
                 modifier = Modifier
@@ -313,7 +294,7 @@ private fun GalleryTopBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (!albumsMode) {
+            if (!state.isHiddenMode) {
                 TopBarIconButton(
                     icon = FcgIcons.Search,
                     description = "Search local media",
@@ -548,10 +529,7 @@ private fun GalleryControlsRow(
         horizontalArrangement = Arrangement.spacedBy(FcgDimens.xs),
     ) {
         if (!state.isHiddenMode) {
-            ViewModeToggle(
-                current = state.viewMode,
-                onSelect = callbacks.onSetViewMode,
-            )
+            // No view mode toggle - Albums is now a separate tab
         } else {
             Text(
                 text = "Hidden",
@@ -571,70 +549,6 @@ private fun GalleryControlsRow(
             modifier = Modifier.semantics {
                 stateDescription = if (state.totalCount == 1) "1 item" else "${state.totalCount} items"
             },
-        )
-    }
-}
-
-@Composable
-private fun ViewModeToggle(
-    current: GalleryViewMode,
-    onSelect: (GalleryViewMode) -> Unit,
-) {
-    val colors = FcgTheme.colors
-    Row(
-        modifier = Modifier
-            .background(colors.surfaceContainer, RoundedCornerShape(8.dp))
-            .padding(2.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        ViewModeTab(
-            label = "Timeline",
-            icon = FcgIcons.Schedule,
-            selected = current == GalleryViewMode.TIMELINE,
-            onClick = { onSelect(GalleryViewMode.TIMELINE) },
-        )
-        ViewModeTab(
-            label = "Albums",
-            icon = FcgIcons.GridView,
-            selected = current == GalleryViewMode.ALBUMS,
-            onClick = { onSelect(GalleryViewMode.ALBUMS) },
-        )
-    }
-}
-
-@Composable
-private fun ViewModeTab(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = FcgTheme.colors
-    val container = if (selected) colors.primaryContainer else Color.Transparent
-    val content = if (selected) colors.onPrimaryContainer else colors.onSurfaceMuted
-    Row(
-        modifier = Modifier
-            .heightIn(min = 40.dp)
-            .clickable(role = Role.Tab, onClick = onClick)
-            .semantics {
-                this.selected = selected
-                stateDescription = if (selected) "Selected" else "Not selected"
-            }
-            .background(container, RoundedCornerShape(6.dp))
-            .padding(horizontal = FcgDimens.sm, vertical = FcgDimens.xs),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(FcgDimens.xxs),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = content,
-            modifier = Modifier.size(18.dp),
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge,
-            color = content,
         )
     }
 }

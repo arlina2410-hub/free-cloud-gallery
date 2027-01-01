@@ -224,7 +224,7 @@ fun VideoPlayerScreen(
                         onClick = callbacks.onClosePlayer,
                         modifier = Modifier.size(FcgDimens.touchTarget),
                     ) {
-                        Icon(FcgIcons.Back, contentDescription = "Back to gallery")
+                        Icon(FcgIcons.ArrowBack, contentDescription = "Back to gallery")
                     }
                     Column(modifier = Modifier.weight(1f).padding(horizontal = FcgDimens.xxs)) {
                         Text(
@@ -252,7 +252,7 @@ fun VideoPlayerScreen(
                         modifier = Modifier.size(FcgDimens.touchTarget),
                     ) {
                         Icon(
-                            imageVector = if (hidden) FcgIcons.Eye else FcgIcons.EyeOff,
+                            imageVector = if (hidden) FcgIcons.Visibility else FcgIcons.VisibilityOff,
                             contentDescription = if (hidden) "Unhide video" else "Hide video",
                         )
                     }
@@ -260,8 +260,9 @@ fun VideoPlayerScreen(
             }
 
             if (!usable) {
+                val context = LocalContext.current
                 VideoMessagePanel(
-                    icon = if (permissionDenied) FcgIcons.Lock else FcgIcons.Unavailable,
+                    icon = if (permissionDenied) FcgIcons.Lock else FcgIcons.Image,
                     title = when {
                         permissionDenied -> "Media access is off"
                         item.accessState != LocalAccessState.ACCESSIBLE -> "File is no longer accessible"
@@ -457,7 +458,7 @@ private fun VideoPlaybackArea(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Icon(
-                    imageVector = FcgIcons.Unavailable,
+                    imageVector = FcgIcons.Image,
                     contentDescription = null,
                     tint = colors.onSurfaceMuted,
                     modifier = Modifier.size(48.dp),
@@ -532,7 +533,7 @@ private fun VideoPlaybackArea(
                     modifier = Modifier.size(FcgDimens.touchTarget),
                 ) {
                     Icon(
-                        imageVector = if (playing) FcgIcons.Pause else FcgIcons.Play,
+                        imageVector = if (playing) FcgIcons.PauseFill else FcgIcons.PlayArrowFill,
                         contentDescription = if (playing) "Pause video" else "Play video",
                         tint = if (canControl) Color.White else Color.White.copy(alpha = 0.45f),
                         modifier = Modifier.size(FcgDimens.iconSize),

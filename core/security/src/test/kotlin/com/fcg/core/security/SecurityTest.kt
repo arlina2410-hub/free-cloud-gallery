@@ -289,8 +289,75 @@ class SecurityTest {
     fun nonAesKeyProviderFailsClosed() {
         val badKey = SecretKeySpec(ByteArray(32), "ChaCha20") as SecretKey
         val store = AesGcmSecretStore({ badKey })
-        assertThat(runCatching { store.putSecret("a", byteArrayOf(1)) }.exceptionOrNull())
-            .isInstanceOf(SecretStoreException::class.java)
+        val error = runCatching { store.putSecret("a", byteArrayOf(1)) }.exceptionOrNull()
+        assertThat(error).isInstanceOf(SecretStoreException::class.java)
+        assertThat((error as SecretStoreException).failure).isEqualTo(SecretStoreFailure.NON_AES_KEY)
+    }
+
+    @Test
+    fun aesGcmSecretStoreClassifiesEnvelopeAndIntegrityFailures() {
+        val backend = InMemoryEncryptedBlobBackend()
+        val store = AesGcmSecretStore({ syntheticKey }, backend)
+        backend.write("truncated", byteArrayOf(1, 2, 3))
+        val truncated = runCatching { store.getSecret("truncated") }.exceptionOrNull()
+        assertThat(truncated).isInstanceOf(SecretStoreException::class.java)
+        assertThat((truncated as SecretStoreException).failure).isEqualTo(SecretStoreFailure.ENVELOPE_TRUNCATED)
+
+        store.putSecret("tampered", "synthetic-secret".toByteArray())
+        val tampered = backend.read("tampered")!!.copyOf()
+        tampered[tampered.lastIndex] = (tampered.last().toInt() xor 0xff).toByte()
+        backend.write("tampered", tampered)
+        val decryptError = runCatching { store.getSecret("tampered") }.exceptionOrNull()
+        assertThat(decryptError).isInstanceOf(SecretStoreException::class.java)
+        assertThat((decryptError as SecretStoreException).failure).isEqualTo(SecretStoreFailure.DECRYPTION_FAILED)
+        assertThat(decryptError.safeDiagnostic()).contains("Stored secret failed integrity verification")
+        assertThat(decryptError.safeDiagnostic()).contains("AEADBadTagException")
+        assertThat(decryptError.safeDiagnostic()).doesNotContain("synthetic-secret")
+    }
+
+    @Test
+    fun secretStoreFailureDiagnosticsPreserveRootCauseAndRedactSensitiveDetail() {
+        val keystoreError = SecretStoreException(
+            SecretStoreFailure.KEY_CREATE_FAILED,
+            "Secret key could not be created",
+            IllegalStateException("keystore failed for password=synthetic-password at /data/user/0/com.fcg.app/files/secret"),
+        )
+        assertThat(keystoreError.safeDiagnostic()).contains("Secret key could not be created")
+        assertThat(keystoreError.safeDiagnostic()).contains("IllegalStateException")
+        assertThat(keystoreError.safeDiagnostic()).doesNotContain("synthetic-password")
+        assertThat(keystoreError.safeDiagnostic()).doesNotContain("/data/user/0")
+
+        val store = AesGcmSecretStore({ throw keystoreError })
+        val propagated = runCatching { store.putSecret("a", byteArrayOf(1)) }.exceptionOrNull()
+        assertThat(propagated).isSameInstanceAs(keystoreError)
+        assertThat(propagated?.message).doesNotContain("synthetic-password")
+    }
+
+    @Test
+    fun aesGcmSecretStoreWrapsBackendFailuresWithClassifiedDiagnostics() {
+        val failingRead = object : EncryptedBlobBackend {
+            override fun read(alias: String): ByteArray? = throw IllegalStateException("read failed at /data/user/0/private")
+            override fun write(alias: String, envelope: ByteArray) = Unit
+            override fun remove(alias: String) = Unit
+        }
+        val readStore = AesGcmSecretStore({ syntheticKey }, failingRead)
+        val readError = runCatching { readStore.getSecret("a") }.exceptionOrNull() as SecretStoreException
+        assertThat(readError.failure).isEqualTo(SecretStoreFailure.STORAGE_READ_FAILED)
+        assertThat(readError.safeDiagnostic()).contains("Encrypted secret could not be read")
+        assertThat(readError.safeDiagnostic()).contains("IllegalStateException")
+        assertThat(readError.safeDiagnostic()).doesNotContain("/data/user/0")
+
+        val failingWrite = object : EncryptedBlobBackend {
+            override fun read(alias: String): ByteArray? = null
+            override fun write(alias: String, envelope: ByteArray) = throw IllegalStateException("disk full")
+            override fun remove(alias: String) = Unit
+        }
+        val writeStore = AesGcmSecretStore({ syntheticKey }, failingWrite)
+        val writeError = runCatching { writeStore.putSecret("a", byteArrayOf(1)) }.exceptionOrNull() as SecretStoreException
+        assertThat(writeError.failure).isEqualTo(SecretStoreFailure.STORAGE_WRITE_FAILED)
+        assertThat(writeError.safeDiagnostic()).contains("Encrypted secret could not be written")
+        assertThat(writeError.safeDiagnostic()).contains("IllegalStateException")
+        assertThat(writeError.safeDiagnostic()).contains("disk full")
     }
 
     private class FakeClock(var now: Long) : TimeProvider {
