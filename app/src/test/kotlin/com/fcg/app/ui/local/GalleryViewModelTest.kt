@@ -4,6 +4,11 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import com.fcg.app.MutableClock
 import com.fcg.app.TestRepository
@@ -56,6 +61,7 @@ class GalleryViewModelTest {
     private val launched = ArrayList<Intent>()
     private var unrelatedShareLaunch: (() -> Unit)? = null
     private val clock = MutableClock()
+    private val viewModelStores = mutableListOf<ViewModelStore>()
 
     private class ScriptedDeleteService : LocalDeleteService {
         var onRequest: suspend (List<LocalMediaItem>) -> LocalDeleteStep = { LocalDeleteStep.Done() }
@@ -96,12 +102,39 @@ class GalleryViewModelTest {
         deleteService = ScriptedDeleteService()
         coordinator = LocalDeleteCoordinator(testRepo.repository, deleteService)
         launched.clear()
+        viewModelStores.clear()
     }
 
     @After
-    fun tearDown() = runBlocking {
-        testRepo.database.close()
-        Dispatchers.resetMain()
+    fun tearDown() {
+        var failure: Throwable? = null
+        try {
+            // Clear tracked ViewModelStores first so every viewModelScope collector is cancelled
+            // before the database closes and before Dispatchers.Main is reset. Otherwise a live
+            // collector from this test can touch Dispatchers.Main while the next test sets it.
+            for (store in viewModelStores.toList()) {
+                try {
+                    store.clear()
+                } catch (t: Throwable) {
+                    if (failure == null) failure = t
+                }
+            }
+            viewModelStores.clear()
+            if (::testRepo.isInitialized) {
+                try {
+                    testRepo.database.close()
+                } catch (t: Throwable) {
+                    if (failure == null) failure = t
+                }
+            }
+        } finally {
+            try {
+                Dispatchers.resetMain()
+            } catch (t: Throwable) {
+                if (failure == null) failure = t
+            }
+        }
+        failure?.let { throw it }
     }
 
     private fun createViewModel(): GalleryViewModel {
@@ -109,16 +142,28 @@ class GalleryViewModelTest {
             launched += intent
             unrelatedShareLaunch?.invoke()
         }
-        return GalleryViewModel(
-            repository = testRepo.repository,
-            mediaSource = source,
-            permissionInspector = inspector,
-            preferences = preferences,
-            deleteCoordinator = coordinator,
-            shareService = shareService,
-            clock = clock,
-            sdkInt = 34,
-        )
+        val store = ViewModelStore()
+        viewModelStores += store
+        val owner = object : ViewModelStoreOwner {
+            override val viewModelStore: ViewModelStore = store
+        }
+        return ViewModelProvider(
+            owner,
+            viewModelFactory {
+                initializer {
+                    GalleryViewModel(
+                        repository = testRepo.repository,
+                        mediaSource = source,
+                        permissionInspector = inspector,
+                        preferences = preferences,
+                        deleteCoordinator = coordinator,
+                        shareService = shareService,
+                        clock = clock,
+                        sdkInt = 34,
+                    )
+                }
+            },
+        )[GalleryViewModel::class.java]
     }
 
     private suspend fun awaitCondition(timeoutMs: Long = 8_000L, condition: () -> Boolean) {

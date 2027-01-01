@@ -51,9 +51,12 @@ class BackupViewModelTest {
 
     @After
     fun tearDown() {
-        fixtures.forEach { fixture -> try { fixture.close() } catch (_: Exception) { } }
-        fixtures.clear()
-        Dispatchers.resetMain()
+        try {
+            fixtures.forEach { fixture -> try { fixture.close() } catch (_: Exception) { } }
+            fixtures.clear()
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 
     private fun fixture(

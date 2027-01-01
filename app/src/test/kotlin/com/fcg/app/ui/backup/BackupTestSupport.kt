@@ -233,9 +233,17 @@ class BackupViewModelFixture(
     )[BackupViewModel::class.java]
 
     fun close() {
-        owner.viewModelStore.clear()
-        database.close()
-        cacheDir.deleteRecursively()
+        try {
+            // Cancel viewModelScope collectors before closing the database (and always reset the
+            // rest of the fixture even if clearing a ViewModel throws).
+            owner.viewModelStore.clear()
+        } finally {
+            try {
+                database.close()
+            } finally {
+                cacheDir.deleteRecursively()
+            }
+        }
     }
 
     fun localItem(
