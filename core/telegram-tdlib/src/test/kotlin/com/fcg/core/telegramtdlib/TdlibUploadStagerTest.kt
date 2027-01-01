@@ -1,6 +1,7 @@
 package com.fcg.core.telegramtdlib
 
 import com.fcg.core.model.ErrorCategory
+import com.fcg.core.model.PreviewThumbnail
 import com.fcg.core.model.Sha256
 import com.fcg.core.telegramapi.ContentStreamProvider
 import kotlinx.coroutines.CancellationException
@@ -55,6 +56,38 @@ class TdlibUploadStagerTest {
             stager.cleanup(staged)
         }
         assertFalse(staged.file.exists())
+        assertFalse(staged.file.parentFile!!.exists())
+    }
+
+    @Test
+    fun `preview staging never overwrites an original with a colliding display name`() = runBlocking {
+        val (stager, _) = stager()
+        val originalBytes = "original file named like preview".toByteArray()
+        val originalSha = com.fcg.core.model.Sha256.hex(originalBytes)
+        val originalProvider = ContentStreamProvider { ByteArrayInputStream(originalBytes) }
+        val staged = stager.stage(
+            displayName = "fcg-preview.jpg",
+            declaredSizeBytes = originalBytes.size.toLong(),
+            declaredSha256 = originalSha,
+            content = originalProvider,
+            onProgress = {},
+        )
+        try {
+            val previewBytes = "derived preview bytes".toByteArray()
+            val previewFile = requireNotNull(
+                stager.stageThumbnail(
+                    staged,
+                    PreviewThumbnail(previewBytes, PreviewThumbnail.MIME_JPEG, 80, 60),
+                ),
+            )
+            assertTrue(previewFile != staged.file)
+            assertEquals("fcg-preview.jpg", staged.file.name)
+            assertArrayEquals(originalBytes, staged.file.readBytes())
+            assertArrayEquals(previewBytes, previewFile.readBytes())
+            assertArrayEquals(originalBytes, staged.file.readBytes())
+        } finally {
+            stager.cleanup(staged)
+        }
         assertFalse(staged.file.parentFile!!.exists())
     }
 
@@ -140,5 +173,29 @@ class TdlibUploadStagerTest {
         TdlibUploadStager(root).cleanupOrphanedUploads()
         assertFalse(orphan.exists())
         assertTrue(keep.exists())
+    }
+
+    @Test
+    fun `preview thumbnail is staged beside the original and cleaned with it`() = runBlocking {
+        val (stager, _) = stager()
+        val staged = stager.stage(
+            displayName = "photo.jpg",
+            declaredSizeBytes = bytes.size.toLong(),
+            declaredSha256 = sha,
+            content = provider(),
+            onProgress = {},
+        )
+        try {
+            val previewBytes = "small preview jpeg".toByteArray()
+            val preview = PreviewThumbnail(previewBytes, PreviewThumbnail.MIME_JPEG, 80, 60)
+            val previewFile = requireNotNull(stager.stageThumbnail(staged, preview))
+            assertEquals(staged.file.parentFile, previewFile.parentFile)
+            assertArrayEquals(previewBytes, previewFile.readBytes())
+            assertArrayEquals(bytes, staged.file.readBytes())
+            assertTrue(staged.file.exists())
+        } finally {
+            stager.cleanup(staged)
+        }
+        assertFalse(staged.file.parentFile!!.exists())
     }
 }

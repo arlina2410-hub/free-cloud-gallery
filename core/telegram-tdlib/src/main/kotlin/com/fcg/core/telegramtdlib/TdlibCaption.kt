@@ -1,6 +1,7 @@
 package com.fcg.core.telegramtdlib
 
 import com.fcg.core.model.ArchiveMarkerCodec
+import org.drinkless.tdlib.TdApi
 
 /**
  * FCG document captions carry the existing archive marker on the first line and a separate
@@ -21,6 +22,21 @@ internal object TdlibCaption {
         val caption = "$marker\n$TOKEN_LINE_PREFIX$clientToken"
         if (caption.length > MAX_CAPTION_LENGTH) return null
         return caption
+    }
+
+    /**
+     * Builds the same exact marker/token text wrapped in one TDLib spoiler entity. TDLib 1.8.72
+     * has no hidden caption-metadata field; a spoiler entity keeps the exact plain caption text
+     * needed for archive discovery, exact-token reconciliation and restore while obscuring it in
+     * Telegram clients that support spoilers. Offsets/length are UTF-16 code units, matching
+     * Kotlin string indices and TDLib's TextEntity contract.
+     */
+    fun formatted(marker: String, clientToken: String): TdApi.FormattedText? {
+        val caption = build(marker, clientToken) ?: return null
+        return TdApi.FormattedText(
+            caption,
+            arrayOf(TdApi.TextEntity(0, caption.length, TdApi.TextEntityTypeSpoiler())),
+        )
     }
 
     fun firstLine(caption: String?): String? {

@@ -5,10 +5,12 @@ import com.fcg.core.database.FcgDatabase
 import com.fcg.core.database.RestoreRecordEntity
 import com.fcg.core.database.toEntity
 import com.fcg.core.database.toModel
+import com.fcg.core.model.ArchiveMarker
 import com.fcg.core.model.ArchiveMarkerCodec
 import com.fcg.core.model.BackupRule
 import com.fcg.core.model.BackupRuleId
 import com.fcg.core.model.DestinationId
+import com.fcg.core.model.DestinationKind
 import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.IntegrityLevel
 import com.fcg.core.model.LocalAccessState
@@ -17,8 +19,12 @@ import com.fcg.core.model.LocalSourceKind
 import com.fcg.core.model.MediaPermissionState
 import com.fcg.core.model.NetworkPolicy
 import com.fcg.core.model.NetworkState
+import com.fcg.core.model.NoPreviewThumbnailGenerator
+import com.fcg.core.model.PreviewThumbnail
+import com.fcg.core.model.PreviewThumbnailGenerator
 import com.fcg.core.model.RemoteBackupId
 import com.fcg.core.model.RemoteBackupStatus
+import com.fcg.core.model.RemoteReference
 import com.fcg.core.model.RestoreWriteRequest
 import com.fcg.core.model.RestoreWriteResult
 import com.fcg.core.model.SourceFingerprint
@@ -30,6 +36,7 @@ import com.fcg.core.model.WorkProvenance
 import com.fcg.core.model.WorkQueueSupport
 import com.fcg.core.model.WorkState
 import com.fcg.core.telegramapi.ArchivePage
+import com.fcg.core.telegramapi.ArchiveRemoteItem
 import com.fcg.core.telegramapi.AuthFlowState
 import com.fcg.core.telegramapi.GatewayError
 import com.fcg.core.telegramapi.GatewayResult
@@ -59,6 +66,7 @@ class CoreDataIntegrationTest {
         pageSize: Int = 50,
         registerDestination: Boolean = true,
         maxUploadBytes: Long = 10_000_000,
+        previewThumbnailGenerator: PreviewThumbnailGenerator = NoPreviewThumbnailGenerator,
     ) {
         val clock = MutableClock()
         val conditions = MutableDeviceConditions()
@@ -79,7 +87,15 @@ class CoreDataIntegrationTest {
         val restoreHistory = RestoreHistoryRepository(db)
         val archiveRepo = ArchiveScanRepository(db)
         val coordinator = BackupCoordinator(content, queueRepo, localRepo, destinationRepo, ruleRepo, clock)
-        val orchestrator = BackupOrchestrator(db, gateway, content, conditions, clock, queueRepo)
+        val orchestrator = BackupOrchestrator(
+            db,
+            gateway,
+            content,
+            conditions,
+            clock,
+            queueRepo,
+            previewThumbnailGenerator = previewThumbnailGenerator,
+        )
         val archiveService = ArchiveReconstructionService(db, gateway, clock)
         val remoteDeleteService = RemoteDeleteService(db, gateway, clock)
 
@@ -781,6 +797,64 @@ class CoreDataIntegrationTest {
         assertThat(denied.reason).contains("Posting")
         assertThat(f.destinationRepo.getById(unpostable.id)!!.activeForNewWork).isFalse()
         assertThat(f.destinationRepo.getActive()!!.id).isEqualTo(f.destination.id)
+    }
+
+    @Test
+    fun savedMessagesDestinationPersistsRefreshSelectionAndAllowsUploadProcessing() = runTest {
+        val f = Fixture()
+        val saved = f.destination.copy(
+            kind = DestinationKind.SAVED_MESSAGES,
+            displayName = "Saved Messages",
+            remotePeerId = "42",
+            activeForNewWork = false,
+        )
+        f.gateway.registerDestination(saved)
+
+        val refreshed = f.destinationRepo.refreshFromGateway()
+        assertThat(refreshed).isInstanceOf(GatewayResult.Success::class.java)
+        val reopenedRepo = DestinationRepository(f.db, f.gateway, f.clock)
+        val persisted = reopenedRepo.getById(saved.id)!!
+        assertThat(persisted.kind).isEqualTo(DestinationKind.SAVED_MESSAGES)
+        assertThat(persisted.displayName).isEqualTo("Saved Messages")
+        assertThat(persisted.activeForNewWork).isFalse()
+        assertThat(reopenedRepo.getActive()).isNull()
+
+        val bytes = "saved destination payload".toByteArray()
+        val local = testLocalItem(
+            id = "local-saved-destination",
+            name = "Saved.jpg",
+            size = bytes.size.toLong(),
+            now = f.clock.now,
+        )
+        f.seedLocal(local to bytes)
+        val blocked = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = saved.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        )
+        assertThat(blocked).isInstanceOf(UploadEnqueueResult.Rejected::class.java)
+
+        val selection = reopenedRepo.selectActiveDestination(saved.id)
+        assertThat(selection.selectable).isTrue()
+        val active = f.destinationRepo.getActive()!!
+        assertThat(active.id).isEqualTo(saved.id)
+        assertThat(active.kind).isEqualTo(DestinationKind.SAVED_MESSAGES)
+        assertThat(active.activeForNewWork).isTrue()
+        assertThat(active.canAcceptNewWork).isTrue()
+
+        val queued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = active.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        )
+        assertThat(queued).isInstanceOf(UploadEnqueueResult.Enqueued::class.java)
+        f.orchestrator.pump()
+        val record = f.remoteRepo.getConfirmed().single()
+        assertThat(record.destinationId).isEqualTo(saved.id)
+        assertThat(record.status).isEqualTo(RemoteBackupStatus.CONFIRMED)
+        assertThat(f.gateway.storedBytesFor(record.remoteReference)).isEqualTo(bytes)
     }
 
     @Test
@@ -1527,6 +1601,68 @@ class CoreDataIntegrationTest {
     }
 
     @Test
+    fun archiveScanReconstructsOnlyAvailableItemsWithFetchableReferences() = runTest {
+        val f = Fixture()
+        val dest = f.setupDestination()
+        val markers = listOf("rb_unavailable", "rb_valid").associateWith { id ->
+            ArchiveMarkerCodec.encode(
+                ArchiveMarker(
+                    backupId = RemoteBackupId(id),
+                    originalDisplayName = "$id.jpg",
+                    originalSizeBytes = 5,
+                    originalSha256 = "a".repeat(64),
+                    originalMimeType = "image/jpeg",
+                ),
+            )
+        }
+        val unavailable = ArchiveRemoteItem(
+            reference = RemoteReference(
+                destinationId = dest.id,
+                remotePeerId = dest.remotePeerId,
+                remoteMessageId = "770",
+                remoteFileReference = null,
+                remoteFileSizeBytes = 5,
+            ),
+            marker = markers.getValue("rb_unavailable"),
+            originalDisplayName = "unavailable.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 5,
+            remoteAvailable = false,
+        )
+        val valid = ArchiveRemoteItem(
+            reference = RemoteReference(
+                destinationId = dest.id,
+                remotePeerId = dest.remotePeerId,
+                remoteMessageId = "771",
+                remoteFileReference = "file-771",
+                remoteFileSizeBytes = 5,
+            ),
+            marker = markers.getValue("rb_valid"),
+            originalDisplayName = "valid.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 5,
+            remoteAvailable = true,
+        )
+        val hooked = HookedTelegramGateway(f.gateway)
+        hooked.enumerateAction = { _, pageToken ->
+            if (pageToken == null) {
+                GatewayResult.Success(ArchivePage(items = listOf(unavailable, valid), nextPageToken = null))
+            } else {
+                null
+            }
+        }
+        val service = ArchiveReconstructionService(f.db, hooked, f.clock)
+        val outcome = service.scanDestination(dest.id)
+
+        assertThat(outcome.error).isNull()
+        assertThat(outcome.scan.itemsSeen).isEqualTo(2)
+        assertThat(outcome.scan.itemsReconstructed).isEqualTo(1)
+        val confirmed = f.remoteRepo.getConfirmed().single()
+        assertThat(confirmed.id).isEqualTo(RemoteBackupId("rb_valid"))
+        assertThat(confirmed.remoteReference.remoteFileReference).isEqualTo("file-771")
+    }
+
+    @Test
     fun archiveScanPersistsFailureOnRepeatedPageToken() = runTest {
         val f = Fixture()
         f.setupDestination()
@@ -2235,5 +2371,87 @@ class CoreDataIntegrationTest {
         assertThat(confirmed.single().id).isEqualTo(reissued.work.newRemoteBackupId)
         assertThat(confirmed.single().originalSha256).isEqualTo(sha256(bytes))
         assertThat(f.localRepo.getById(local.id)).isNotNull()
+    }
+
+    @Test
+    fun uploadSendsBoundedPreviewSeparatelyAndNeverAltersOriginalOrArchiveDiscovery() = runTest {
+        val preview = PreviewThumbnail(
+            bytes = "small preview jpeg".toByteArray(),
+            mimeType = PreviewThumbnail.MIME_JPEG,
+            width = 64,
+            height = 48,
+        )
+        var generatorMime: String? = null
+        var generatorReadBytes = -1
+        val generator = PreviewThumbnailGenerator { mimeType, openOriginal ->
+            generatorMime = mimeType
+            generatorReadBytes = openOriginal()?.use { it.readBytes() }?.size ?: -1
+            preview
+        }
+        val f = Fixture(previewThumbnailGenerator = generator)
+        val bytes = "original full-resolution photo bytes".toByteArray()
+        val local = testLocalItem(id = "local-preview", name = "photo.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        val dest = f.setupDestination()
+
+        val enqueued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = dest.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        f.orchestrator.pump()
+
+        assertThat(f.queueRepo.getById(enqueued.work.id)!!.state).isEqualTo(WorkState.CONFIRMED)
+        val backup = f.remoteRepo.getConfirmed().single()
+        assertThat(generatorMime).isEqualTo("image/jpeg")
+        assertThat(generatorReadBytes).isEqualTo(bytes.size)
+        assertThat(f.gateway.storedBytesFor(backup.remoteReference)).isEqualTo(bytes)
+        assertThat(f.gateway.storedThumbnailBytesFor(backup.remoteReference)).isEqualTo(preview.bytes)
+        assertThat(f.content.files[local.id.value]!!.bytes).isEqualTo(bytes)
+
+        val page = (f.gateway.enumerateDestination(dest.id) as GatewayResult.Success).value
+        val item = page.items.single()
+        assertThat(item.marker).isNotNull()
+        assertThat(item.reference).isEqualTo(backup.remoteReference)
+        assertThat(item.thumbnail).isNotNull()
+        assertThat(item.thumbnail!!.downloadable).isTrue()
+        assertThat(item.thumbnail!!.width).isEqualTo(64)
+        assertThat(item.thumbnail!!.height).isEqualTo(48)
+        assertThat(item.thumbnail!!.mimeType).isEqualTo(PreviewThumbnail.MIME_JPEG)
+        assertThat(item.sizeBytes).isEqualTo(bytes.size.toLong())
+    }
+
+    @Test
+    fun previewGenerationFailureAndNonImageContentNeverBlockOrAlterOriginalUpload() = runTest {
+        var calls = 0
+        val failingGenerator = PreviewThumbnailGenerator { _, openOriginal ->
+            calls++
+            openOriginal()?.use { it.readBytes() }
+            throw IllegalStateException("decoder unavailable")
+        }
+        val f = Fixture(previewThumbnailGenerator = failingGenerator)
+        val bytes = "original remains byte-identical".toByteArray()
+        val local = testLocalItem(id = "local-no-preview", name = "photo.jpg", size = bytes.size.toLong(), now = f.clock.now)
+        f.seedLocal(local to bytes)
+        val dest = f.setupDestination()
+
+        val enqueued = f.coordinator.queueManualUpload(
+            localMediaId = local.id,
+            destinationId = dest.id,
+            networkPolicy = NetworkPolicy.WIFI_ONLY,
+            chargingOnly = false,
+        ) as UploadEnqueueResult.Enqueued
+        f.orchestrator.pump()
+
+        assertThat(calls).isEqualTo(1)
+        assertThat(f.queueRepo.getById(enqueued.work.id)!!.state).isEqualTo(WorkState.CONFIRMED)
+        val backup = f.remoteRepo.getConfirmed().single()
+        assertThat(f.gateway.storedBytesFor(backup.remoteReference)).isEqualTo(bytes)
+        assertThat(f.gateway.storedThumbnailBytesFor(backup.remoteReference)).isNull()
+        assertThat(f.content.files[local.id.value]!!.bytes).isEqualTo(bytes)
+        val page = (f.gateway.enumerateDestination(dest.id) as GatewayResult.Success).value
+        assertThat(page.items.single().marker).isNotNull()
+        assertThat(page.items.single().thumbnail).isNull()
     }
 }

@@ -1,6 +1,9 @@
-# FCG Dependency and Licence Inventory (Phase 1)
+# FCG Dependency and Licence Inventory (Phase 1 + P2.1 frontend)
 
-Recorded: 2026-12-21; updated 2026-12-22 for the Phase 1 TDLib adapter. Source of versions:
+Recorded: 2026-12-21; updated 2026-12-22 for the Phase 1 TDLib adapter and again 2026-12-22 for the
+owner-approved Phase 2 P2.1 frontend stack (Compose/M3, Navigation, Lifecycle, Coil, Media3 and
+Compose UI test libraries; see `reports/phase-2-frontend/P2.0-PLANNING-REPORT.md` §12.2 and the
+owner's P2.1 authorization). Source of versions:
 `gradle/libs.versions.toml` and module `build.gradle.kts` files. This is a direct-dependency
 engineering register, not a legal audit or a complete transitive notice file. Licence
 identifications below are from the upstream projects' metadata; no automated licence-scanning tool
@@ -22,6 +25,31 @@ review should verify transitive notices before distribution.
 | `androidx.exifinterface:exifinterface` | 1.4.2 | `:core:media` | EXIF metadata reading | Apache-2.0 | Yes |
 | AndroidX Startup (transitive via WorkManager) | resolved transitively | `:app` runtime | App startup provider used by WorkManager | Apache-2.0 | Yes |
 | `io.github.tdlib-android:core` (prebuilt TDLib + Java/JNI binding) | 0.1.6 (TDLib 1.8.72) | `:core:telegram-tdlib` (shipped via `:app`) | Official TDLib client library (community-maintained prebuilt AAR) for the user-account backup path | BSL-1.0 (declared in the artifact POM; TDLib upstream licence) | Yes — Java binding plus `libtdjni.so` for `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` |
+
+### P2.1 frontend additions (approved in P2.1 authorization; added 2026-12-22)
+
+All of these are AndroidX/Kotlin Apache-2.0-family open-source artifacts resolved from `google()` and
+`mavenCentral()` only. They add no native ABI libraries beyond existing TDLib; Media3 and Coil use
+platform codecs/fetchers. Versions are pinned in `gradle/libs.versions.toml`.
+
+| Artifact / plugin | Version | Used by | Purpose | Licence | Shipped in app artifact? |
+|---|---|---|---|---|---|
+| Kotlin Compose compiler plugin (`org.jetbrains.kotlin.plugin.compose`) | 2.5.0 | build only (`:app`) | Compose compiler plugin matching Kotlin 2.5.0 | Apache-2.0 | No |
+| Compose BOM (`androidx.compose:compose-bom`) | 2026.12.00 | `:app` | Aligns Compose artifacts (ui/foundation 1.13.1, material3 1.5.0); these artifacts declare `minCompileSdk 37.1`, so the app compiles with `compileSdk 37`/`compileSdkMinor 1` while `minSdk 29`/`targetSdk 36` stay unchanged | Apache-2.0 | Version alignment only |
+| `androidx.compose.ui:ui` / `androidx.compose.foundation:foundation` / `androidx.compose.material3:material3` | BOM 2026.12.00 | `:app` | Declarative UI, lazy grid/pager, Material 3 components/sheets | Apache-2.0 | Yes |
+| `androidx.activity:activity-compose` | 1.13.1 | `:app` | Single-activity Compose host and Activity Result launchers | Apache-2.0 | Yes |
+| `androidx.lifecycle:lifecycle-runtime-compose` / `lifecycle-viewmodel-compose` | 2.11.1 | `:app` | Lifecycle-aware state collection and ViewModel integration | Apache-2.0 | Yes |
+| `androidx.navigation:navigation-compose` | 2.10.2 | `:app` | In-app navigation/back stack for Local, Hidden and Settings | Apache-2.0 | Yes |
+| `io.coil-kt.coil3:coil-compose` / `coil-video` | 3.7.0 | `:app` | Local-content image/video-frame thumbnail loading with bounded caches | Apache-2.0 | Yes |
+| `androidx.media3:media3-exoplayer` / `media3-ui-compose` | 1.11.2 | `:app` | In-app local video playback and Compose surface (no Transformer/session/editor modules) | Apache-2.0 | Yes |
+| `androidx.compose.ui:ui-test-junit4` / `ui-test-manifest` | BOM 2026.12.00 | `:app` unit tests / debug manifest | Compose semantics/UI test rules and test host activity | Apache-2.0 | No (test only; manifest debug only) |
+| `androidx.test.espresso:espresso-core` | 3.7.0 | `:app` instrumentation tests (if compiled) | AndroidX UI test interoperability | Apache-2.0 | No |
+| `androidx.test:runner` / `rules` | 1.7.0 / 1.5.0 | `:app` instrumentation tests (if compiled) | Instrumentation test runner/rules for future device runs | Apache-2.0 | No |
+
+Test-only status: JUnit/Truth/coroutines-test/Robolectric/AndroidX test core are already listed
+above. Compose UI tests can run as Robolectric unit tests (TEST-VERIFIED only, not device evidence).
+No Hilt/Koin, Navigation3, DataStore, material-icons-extended, analytics, ads, crash reporting,
+paid SDK or hosted service was added.
 
 ### TDLib artifact provenance (recorded 2026-12-22)
 
@@ -81,7 +109,9 @@ to the runtime classpath. JUnit 4's EPL-1.0 is test-only and not bundled in the 
 | Candidate | Status | Reason |
 |---|---|---|
 | Chitralaya / cloud-gallery reference code or assets | **Not used** | GPL-3.0 vs Apache-2.0/F-Droid licence discrepancy unresolved (see P1.0 §9) |
-| Hilt/Dagger, Compose, Media3, appcompat/biometric UI stack | **Not added in Phase 1** | Belong to future approved UI/architecture decisions; fail-closed auth boundary is provided without them |
+| Hilt/Dagger, Koin, DataStore, Navigation3, material-icons-extended | **Not added** | Not needed for the approved P2.1 stack; manual `AppContainer` and Navigation Compose are used |
+| BiometricPrompt AndroidX library, editor/Transformer/Media3-session modules, cache/download SDKs, FileProvider | **Not added in P2.1** | Platform BiometricPrompt belongs to P2.2-T01; editing (OD-08), remote cache (OD-17/A3) and restore share are out of P2.1 scope |
+| Compose/Media3/Coil | **Added in P2.1** | Approved by the owner's P2.1 authorization per P2.0 §12.2 (see P2.1 frontend additions above) |
 | Ads, analytics, telemetry, crash reporting, paid/hosted SDKs | **Not added** | Explicitly prohibited without owner approval |
 | Destructive Room fallback (`fallbackToDestructiveMigration`) | **Not used** | Would violate data-preservation requirements |
 

@@ -41,6 +41,101 @@ interface LocalMediaDao {
 
     @Query("DELETE FROM local_media WHERE id = :id")
     suspend fun deleteById(id: String): Int
+
+    @Query(
+        """
+        SELECT * FROM local_media
+        WHERE (:visibility = 2 OR (:visibility = 0 AND hidden = 0) OR (:visibility = 1 AND hidden = 1))
+          AND (:category IS NULL
+               OR (:category = 'PHOTO' AND mimeType LIKE 'image/%')
+               OR (:category = 'VIDEO' AND mimeType LIKE 'video/%')
+               OR (:category = 'FILE' AND (mimeType IS NULL OR (mimeType NOT LIKE 'image/%' AND mimeType NOT LIKE 'video/%'))))
+          AND (:folderMode = 0
+               OR (:folderMode = 1 AND folderId = :folderId)
+               OR (:folderMode = 2 AND (folderId IS NULL OR folderId = '')))
+          AND (:unknownDateOnly = 0 OR COALESCE(captureDateMillis, dateModifiedMillis) IS NULL)
+          AND (:dateFrom IS NULL OR COALESCE(captureDateMillis, dateModifiedMillis) >= :dateFrom)
+          AND (:dateTo IS NULL OR COALESCE(captureDateMillis, dateModifiedMillis) <= :dateTo)
+          AND (:searchPattern IS NULL
+               OR displayName LIKE :searchPattern ESCAPE '!'
+               OR IFNULL(mimeType, '') LIKE :searchPattern ESCAPE '!'
+               OR IFNULL(folderName, '') LIKE :searchPattern ESCAPE '!')
+        ORDER BY
+          CASE WHEN :sort IN (0, 1) AND COALESCE(captureDateMillis, dateModifiedMillis) IS NULL THEN 1 ELSE 0 END ASC,
+          CASE WHEN :sort = 0 THEN COALESCE(captureDateMillis, dateModifiedMillis) END DESC,
+          CASE WHEN :sort = 1 THEN COALESCE(captureDateMillis, dateModifiedMillis) END ASC,
+          CASE WHEN :sort = 2 THEN displayName END COLLATE NOCASE ASC,
+          CASE WHEN :sort = 3 THEN displayName END COLLATE NOCASE DESC,
+          CASE WHEN :sort IN (2, 3) AND COALESCE(captureDateMillis, dateModifiedMillis) IS NULL THEN 1 ELSE 0 END ASC,
+          CASE WHEN :sort IN (2, 3) THEN COALESCE(captureDateMillis, dateModifiedMillis) END DESC,
+          id ASC
+        LIMIT :limit OFFSET :offset
+        """,
+    )
+    suspend fun queryPage(
+        visibility: Int,
+        category: String?,
+        folderMode: Int,
+        folderId: String?,
+        unknownDateOnly: Int,
+        dateFrom: Long?,
+        dateTo: Long?,
+        searchPattern: String?,
+        sort: Int,
+        limit: Int,
+        offset: Int,
+    ): List<LocalMediaEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM local_media
+        WHERE (:visibility = 2 OR (:visibility = 0 AND hidden = 0) OR (:visibility = 1 AND hidden = 1))
+          AND (:category IS NULL
+               OR (:category = 'PHOTO' AND mimeType LIKE 'image/%')
+               OR (:category = 'VIDEO' AND mimeType LIKE 'video/%')
+               OR (:category = 'FILE' AND (mimeType IS NULL OR (mimeType NOT LIKE 'image/%' AND mimeType NOT LIKE 'video/%'))))
+          AND (:folderMode = 0
+               OR (:folderMode = 1 AND folderId = :folderId)
+               OR (:folderMode = 2 AND (folderId IS NULL OR folderId = '')))
+          AND (:unknownDateOnly = 0 OR COALESCE(captureDateMillis, dateModifiedMillis) IS NULL)
+          AND (:dateFrom IS NULL OR COALESCE(captureDateMillis, dateModifiedMillis) >= :dateFrom)
+          AND (:dateTo IS NULL OR COALESCE(captureDateMillis, dateModifiedMillis) <= :dateTo)
+          AND (:searchPattern IS NULL
+               OR displayName LIKE :searchPattern ESCAPE '!'
+               OR IFNULL(mimeType, '') LIKE :searchPattern ESCAPE '!'
+               OR IFNULL(folderName, '') LIKE :searchPattern ESCAPE '!')
+        """,
+    )
+    suspend fun countMatching(
+        visibility: Int,
+        category: String?,
+        folderMode: Int,
+        folderId: String?,
+        unknownDateOnly: Int,
+        dateFrom: Long?,
+        dateTo: Long?,
+        searchPattern: String?,
+    ): Int
+
+    @Query(
+        """
+        SELECT NULLIF(folderId, '') AS folderId,
+               MIN(folderName) AS folderName,
+               COUNT(*) AS totalCount,
+               SUM(CASE WHEN mimeType LIKE 'image/%' THEN 1 ELSE 0 END) AS photoCount,
+               SUM(CASE WHEN mimeType LIKE 'video/%' THEN 1 ELSE 0 END) AS videoCount,
+               SUM(CASE WHEN mimeType IS NULL OR (mimeType NOT LIKE 'image/%' AND mimeType NOT LIKE 'video/%') THEN 1 ELSE 0 END) AS fileCount,
+               MAX(COALESCE(captureDateMillis, dateModifiedMillis, 0)) AS latestDateMillis
+        FROM local_media
+        WHERE hidden = 0
+          AND (:category IS NULL
+               OR (:category = 'PHOTO' AND mimeType LIKE 'image/%')
+               OR (:category = 'VIDEO' AND mimeType LIKE 'video/%')
+               OR (:category = 'FILE' AND (mimeType IS NULL OR (mimeType NOT LIKE 'image/%' AND mimeType NOT LIKE 'video/%'))))
+        GROUP BY NULLIF(folderId, '')
+        """,
+    )
+    suspend fun folderAggregates(category: String?): List<LocalFolderAggregate>
 }
 
 @Dao
@@ -95,6 +190,9 @@ interface RemoteBackupDao {
 
     @Query("SELECT * FROM remote_backups WHERE localMediaId = :localMediaId ORDER BY uploadedAtMillis DESC")
     suspend fun getByLocalMediaId(localMediaId: String): List<RemoteBackupEntity>
+
+    @Query("SELECT * FROM remote_backups WHERE localMediaId IN (:localMediaIds) ORDER BY uploadedAtMillis DESC")
+    suspend fun getByLocalMediaIds(localMediaIds: List<String>): List<RemoteBackupEntity>
 
     @Query("SELECT * FROM remote_backups WHERE sourceIdentity = :sourceIdentity AND destinationId = :destinationId")
     suspend fun getBySourceIdentity(sourceIdentity: String, destinationId: String): List<RemoteBackupEntity>

@@ -132,6 +132,7 @@ object ArchiveReconstructionPolicy {
         persistedAtMillis: Long,
     ): RemoteBackupRecord? {
         if (reference.destinationId != destinationId) return null
+        if (reference.remoteFileReference.isNullOrBlank()) return null
         if (reference.remoteFileSizeBytes != null && reference.remoteFileSizeBytes != marker.originalSizeBytes) {
             return null
         }

@@ -8,6 +8,7 @@ import com.fcg.core.model.Sha256
 import com.fcg.core.security.AesGcmSecretStore
 import com.fcg.core.security.InMemoryEncryptedBlobBackend
 import com.fcg.core.security.KeyProvider
+import com.fcg.core.security.SafeLogger
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.nio.file.Files
@@ -79,6 +80,7 @@ internal object TestSecrets {
 
 internal class TdlibTestHarness(
     val tempRoot: File = Files.createTempDirectory("fcg-tdlib-test").toFile(),
+    logger: SafeLogger? = null,
 ) {
     val credentials = TdlibCredentials.from("123456", "0123456789abcdef0123456789abcdef")!!
     val storage = TdlibStorageConfig(
@@ -91,7 +93,15 @@ internal class TdlibTestHarness(
     )
     val secretStore = TestSecrets.store()
     val factory = FakeTdlibClientFactory()
-    val gateway = TdlibTelegramGateway(credentials, storage, secretStore, factory)
+    val gateway = TdlibTelegramGateway(
+        credentials = credentials,
+        storage = storage,
+        secretStore = secretStore,
+        clientFactory = factory,
+        logger = logger,
+        downloadTimeoutMillis = 600L,
+        downloadPollIntervalMillis = 10L,
+    )
 
     val client: FakeTdlibClient
         get() = factory.client
@@ -166,6 +176,10 @@ internal object TdlibTestData {
         sizeBytes: Long = 5,
         dateSeconds: Int = 1_700_000_000,
         localPath: String? = null,
+        thumbnail: TdApi.Thumbnail? = null,
+        minithumbnail: TdApi.Minithumbnail? = null,
+        captionEntities: Array<TdApi.TextEntity> = emptyArray(),
+        localCompleted: Boolean = true,
     ): TdApi.Message = TdApi.Message().apply {
         this.id = id
         this.chatId = chatId
@@ -175,21 +189,62 @@ internal object TdlibTestData {
             TdApi.Document(
                 fileName,
                 mimeType,
-                null,
-                null,
+                minithumbnail,
+                thumbnail,
                 TdApi.File(
                     fileId,
                     sizeBytes,
                     sizeBytes,
                     localPath?.let {
-                        TdApi.LocalFile(it, true, true, false, true, 0, sizeBytes, sizeBytes)
+                        TdApi.LocalFile(
+                            it,
+                            true,
+                            true,
+                            !localCompleted,
+                            localCompleted,
+                            0,
+                            if (localCompleted) sizeBytes else 0L,
+                            if (localCompleted) sizeBytes else 0L,
+                        )
                     },
                     null,
                 ),
             ),
-            TdApi.FormattedText(caption ?: "", emptyArray()),
+            TdApi.FormattedText(caption ?: "", captionEntities),
         )
     }
+
+    fun thumbnail(
+        fileId: Int = 901,
+        width: Int = 90,
+        height: Int = 60,
+        sizeBytes: Long = 3,
+        localPath: String? = null,
+        format: TdApi.ThumbnailFormat = TdApi.ThumbnailFormatJpeg(),
+        localCompleted: Boolean = true,
+    ): TdApi.Thumbnail = TdApi.Thumbnail(
+        format,
+        width,
+        height,
+        TdApi.File(
+            fileId,
+            sizeBytes,
+            sizeBytes,
+            localPath?.let {
+                TdApi.LocalFile(
+                    it,
+                    true,
+                    true,
+                    !localCompleted,
+                    localCompleted,
+                    0,
+                    if (localCompleted) sizeBytes else 0L,
+                    if (localCompleted) sizeBytes else 0L,
+                )
+            },
+            null,
+        ),
+    )
 
     fun marker(
         name: String = "photo.jpg",
@@ -220,6 +275,7 @@ internal class TdlibReadyBackend {
     var searchMessages: Array<TdApi.Message> = emptyArray()
     var messages: MutableMap<Long, TdApi.Message> = mutableMapOf()
     var files: MutableMap<Int, TdApi.File> = mutableMapOf()
+    var downloadFileHandler: (suspend (TdApi.DownloadFile) -> TdApi.Object)? = null
     var deletedRevoke: Boolean? = null
     var deletedMessageIds: List<Long> = emptyList()
     var historyCalls = 0
@@ -264,6 +320,9 @@ internal class TdlibReadyBackend {
         is TdApi.GetMessage -> messages[function.messageId]
             ?: throw TdlibRequestException(404, "Message not found")
         is TdApi.GetFile -> files[function.fileId]
+            ?: throw TdlibRequestException(404, "File not found")
+        is TdApi.DownloadFile -> downloadFileHandler?.invoke(function)
+            ?: files[function.fileId]
             ?: throw TdlibRequestException(404, "File not found")
         is TdApi.DeleteMessages -> {
             deletedRevoke = function.revoke

@@ -65,7 +65,9 @@ class BackupGalleryAuthGate(
     private var failedAttempts: Int = 0
     private var lockedOutUntilMillis: Long = 0L
     private var lastActivityMillis: Long = 0L
-    private var attemptInProgress: Boolean = false
+    private var activeAttemptId: Long? = null
+    private var nextAttemptId: Long = 0L
+    private var epoch: Long = 0L
 
     @Synchronized
     fun state(nowMillis: Long = timeProvider.nowMillis()): GateState {
@@ -78,16 +80,20 @@ class BackupGalleryAuthGate(
     fun isUnlocked(nowMillis: Long = timeProvider.nowMillis()): Boolean = state(nowMillis) == GateState.UNLOCKED
 
     suspend fun unlock(): UnlockResult {
+        val attemptId: Long
+        val attemptEpoch: Long
         synchronized(this) {
             val now = timeProvider.nowMillis()
             expireLockoutIfNeeded(now)
             if (state == GateState.LOCKED_OUT) {
                 return UnlockResult.LockedOut((lockedOutUntilMillis - now).coerceAtLeast(0L))
             }
-            if (attemptInProgress) {
+            if (activeAttemptId != null) {
                 return UnlockResult.Cancelled
             }
-            attemptInProgress = true
+            attemptId = ++nextAttemptId
+            activeAttemptId = attemptId
+            attemptEpoch = epoch
         }
         val result = try {
             provider.authenticate()
@@ -95,50 +101,60 @@ class BackupGalleryAuthGate(
             AuthAttemptResult.Unavailable
         } catch (e: Throwable) {
             // Cooperative cancellation must not be converted into an auth result; reset the guard.
-            synchronized(this) { attemptInProgress = false }
+            synchronized(this) {
+                if (activeAttemptId == attemptId) activeAttemptId = null
+            }
             throw e
         }
         return synchronized(this) {
-            attemptInProgress = false
-            val after = timeProvider.nowMillis()
-            expireLockoutIfNeeded(after)
-            when (result) {
-                AuthAttemptResult.Success -> {
-                    if (state == GateState.LOCKED_OUT) {
-                        UnlockResult.LockedOut((lockedOutUntilMillis - after).coerceAtLeast(0L))
-                    } else {
-                        failedAttempts = 0
-                        state = GateState.UNLOCKED
-                        lastActivityMillis = after
-                        UnlockResult.Unlocked
+            if (activeAttemptId == attemptId) activeAttemptId = null
+            if (epoch != attemptEpoch) {
+                // A lock or background transition happened while the provider prompt was open.
+                // A stale result must never unlock, mutate counters or affect a newer attempt.
+                UnlockResult.Cancelled
+            } else {
+                val after = timeProvider.nowMillis()
+                expireLockoutIfNeeded(after)
+                when (result) {
+                    AuthAttemptResult.Success -> {
+                        if (state == GateState.LOCKED_OUT) {
+                            UnlockResult.LockedOut((lockedOutUntilMillis - after).coerceAtLeast(0L))
+                        } else {
+                            failedAttempts = 0
+                            state = GateState.UNLOCKED
+                            lastActivityMillis = after
+                            UnlockResult.Unlocked
+                        }
                     }
-                }
-                AuthAttemptResult.Failed -> {
-                    failedAttempts++
-                    if (failedAttempts >= config.maxFailedAttempts) {
-                        state = GateState.LOCKED_OUT
-                        lockedOutUntilMillis = after + config.lockoutMillis
-                        UnlockResult.LockedOut(config.lockoutMillis)
-                    } else {
+                    AuthAttemptResult.Failed -> {
+                        failedAttempts++
+                        if (failedAttempts >= config.maxFailedAttempts) {
+                            state = GateState.LOCKED_OUT
+                            lockedOutUntilMillis = after + config.lockoutMillis
+                            UnlockResult.LockedOut(config.lockoutMillis)
+                        } else {
+                            state = GateState.LOCKED
+                            UnlockResult.Failed
+                        }
+                    }
+                    AuthAttemptResult.Cancelled -> {
                         state = GateState.LOCKED
-                        UnlockResult.Failed
+                        UnlockResult.Cancelled
                     }
-                }
-                AuthAttemptResult.Cancelled -> {
-                    state = GateState.LOCKED
-                    UnlockResult.Cancelled
-                }
-                AuthAttemptResult.Unavailable -> {
-                    state = GateState.PROVIDER_UNAVAILABLE
-                    UnlockResult.ProviderUnavailable
+                    AuthAttemptResult.Unavailable -> {
+                        state = GateState.PROVIDER_UNAVAILABLE
+                        UnlockResult.ProviderUnavailable
+                    }
                 }
             }
         }
     }
 
-    /** Any background transition immediately relocks the Backup Gallery. */
+    /** Any background transition immediately relocks the Backup Gallery and invalidates prompts. */
     @Synchronized
     fun onAppBackgrounded() {
+        epoch++
+        activeAttemptId = null
         if (state == GateState.UNLOCKED) {
             state = GateState.LOCKED
         }
@@ -154,6 +170,8 @@ class BackupGalleryAuthGate(
 
     @Synchronized
     fun lock() {
+        epoch++
+        activeAttemptId = null
         if (state == GateState.UNLOCKED) {
             state = GateState.LOCKED
         }

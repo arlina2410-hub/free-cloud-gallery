@@ -3,8 +3,10 @@ package com.fcg.core.telegramapi
 import com.fcg.core.model.BackupDestination
 import com.fcg.core.model.DestinationId
 import com.fcg.core.model.ErrorCategory
+import com.fcg.core.model.PreviewThumbnail
 import com.fcg.core.model.RemoteFileMetadata
 import com.fcg.core.model.RemoteReference
+import com.fcg.core.model.RemoteThumbnailInfo
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -15,6 +17,8 @@ import java.io.OutputStream
 enum class AuthFlowState {
     DISCONNECTED,
     WAITING_PHONE_NUMBER,
+    WAITING_EMAIL_ADDRESS,
+    WAITING_EMAIL_CODE,
     WAITING_CODE,
     WAITING_PASSWORD,
     CONNECTED,
@@ -24,12 +28,35 @@ enum class AuthFlowState {
     UNAVAILABLE,
 }
 
+/**
+ * Structured reason for [AuthFlowState.UNAVAILABLE]. It lets the UI distinguish a build without
+ * Telegram application credentials from a configured client that is initializing or waiting on an
+ * unsupported/limited Telegram authorization step, without parsing human-readable detail text.
+ */
+enum class AuthUnavailableReason {
+    NOT_CONFIGURED,
+    INVALID_CONFIGURATION,
+    NOT_INITIALIZED,
+    INITIALIZING,
+    ACCOUNT_NOT_REGISTERED,
+    QR_CONFIRMATION_REQUIRED,
+    PREMIUM_PURCHASE_REQUIRED,
+    UNSUPPORTED_STATE,
+}
+
 /** Non-secret auth status returned to FCG. */
 data class AuthStatus(
     val state: AuthFlowState,
     val accountRef: String? = null,
     val safeDetail: String? = null,
-)
+    val unavailableReason: AuthUnavailableReason? = null,
+) {
+    init {
+        require(unavailableReason == null || state == AuthFlowState.UNAVAILABLE) {
+            "unavailableReason is only valid when state is UNAVAILABLE"
+        }
+    }
+}
 
 /** Redacted error returned across the gateway boundary. */
 data class GatewayError(
@@ -71,6 +98,11 @@ data class RemoteUploadRequest(
     val sizeBytes: Long,
     val sha256: String,
     val content: ContentStreamProvider,
+    /**
+     * Optional derived preview image sent alongside the original document. It is never a
+     * replacement for or alteration of the original bytes.
+     */
+    val thumbnail: PreviewThumbnail? = null,
 ) {
     init {
         require(destinationPeerId.isNotBlank()) { "destinationPeerId must not be blank" }
@@ -93,6 +125,25 @@ data class DownloadReceipt(
     val sha256: String? = null,
 )
 
+/**
+ * Receipt for a downloaded preview image. This is always separate from the original document
+ * download path; [mimeType] is an image MIME type and the byte count never describes the original.
+ */
+data class ThumbnailReceipt(
+    val bytesWritten: Long,
+    val mimeType: String,
+    val width: Int? = null,
+    val height: Int? = null,
+    val sha256: String? = null,
+) {
+    init {
+        require(bytesWritten >= 0) { "bytesWritten must not be negative" }
+        require(mimeType.isNotBlank()) { "mimeType must not be blank" }
+        require(width == null || width > 0) { "width must be positive" }
+        require(height == null || height > 0) { "height must be positive" }
+    }
+}
+
 data class ArchiveRemoteItem(
     val reference: RemoteReference,
     val marker: String? = null,
@@ -101,7 +152,14 @@ data class ArchiveRemoteItem(
     val sizeBytes: Long? = null,
     val uploadedAtMillis: Long? = null,
     val remoteAvailable: Boolean = true,
-)
+    val thumbnail: RemoteThumbnailInfo? = null,
+) {
+    init {
+        require(!remoteAvailable || !reference.remoteFileReference.isNullOrBlank()) {
+            "remoteAvailable requires a non-blank remoteFileReference"
+        }
+    }
+}
 
 data class ArchivePage(
     val items: List<ArchiveRemoteItem>,
@@ -128,6 +186,10 @@ interface TelegramGateway {
     suspend fun beginAuthorization(): GatewayResult<AuthStatus>
 
     suspend fun submitPhoneNumber(phoneNumber: String): GatewayResult<AuthStatus>
+
+    suspend fun submitEmailAddress(emailAddress: String): GatewayResult<AuthStatus>
+
+    suspend fun submitEmailCode(code: String): GatewayResult<AuthStatus>
 
     suspend fun submitVerificationCode(code: String): GatewayResult<AuthStatus>
 
@@ -162,6 +224,17 @@ interface TelegramGateway {
         sink: OutputStream,
         onProgress: (bytesTransferred: Long) -> Unit = {},
     ): GatewayResult<DownloadReceipt>
+
+    /**
+     * Retrieves only the small provider preview/thumbnail associated with a remote item, never the
+     * original document. Providers without a preview return [ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE];
+     * missing/deleted remote items return [ErrorCategory.REMOTE_UNAVAILABLE].
+     */
+    suspend fun downloadThumbnail(
+        reference: RemoteReference,
+        sink: OutputStream,
+        onProgress: (bytesTransferred: Long) -> Unit = {},
+    ): GatewayResult<ThumbnailReceipt>
 
     suspend fun enumerateDestination(
         destinationId: DestinationId,

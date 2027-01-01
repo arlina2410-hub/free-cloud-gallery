@@ -1,10 +1,13 @@
 package com.fcg.core.telegramtdlib
 
 import com.fcg.core.security.AesGcmSecretStore
+import com.fcg.core.security.SafeLogger
 import com.fcg.core.security.SecretBytes
 import com.fcg.core.security.SecretStoreException
 import com.fcg.core.telegramapi.AuthFlowState
 import com.fcg.core.telegramapi.AuthStatus
+import com.fcg.core.telegramapi.AuthUnavailableReason
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,8 +39,15 @@ internal class TdlibSession(
     private val storage: TdlibStorageConfig,
     private val secretStore: AesGcmSecretStore,
     private val clientFactory: TdlibClientFactory,
+    private val logger: SafeLogger? = null,
     private val secureRandom: SecureRandom = SecureRandom(),
+    private val downloadTimeoutMillis: Long = DEFAULT_DOWNLOAD_TIMEOUT_MILLIS,
+    private val downloadPollIntervalMillis: Long = FILE_POLL_INTERVAL_MILLIS,
 ) {
+    init {
+        require(downloadTimeoutMillis > 0) { "downloadTimeoutMillis must be positive" }
+        require(downloadPollIntervalMillis > 0) { "downloadPollIntervalMillis must be positive" }
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
     private val configureMutex = Mutex()
@@ -59,6 +69,12 @@ internal class TdlibSession(
     private val chats = ConcurrentHashMap<Long, TdApi.Chat>()
     private val supergroups = ConcurrentHashMap<Long, TdApi.Supergroup>()
     private val savedTopics = ConcurrentHashMap<Long, TdApi.SavedMessagesTopic>()
+
+    internal val approvedRoots = TdlibApprovedFileRoots(
+        storage.filesDirectory,
+        storage.databaseDirectory,
+        staleDirectories = listOf(storage.stagingDirectory),
+    )
 
     private val sendLock = Any()
     private val pendingSends = HashMap<Long, CompletableDeferred<SendOutcome>>()
@@ -144,6 +160,7 @@ internal class TdlibSession(
             ?: return AuthStatus(
                 state = AuthFlowState.UNAVAILABLE,
                 safeDetail = "The Telegram session is not initialized",
+                unavailableReason = AuthUnavailableReason.NOT_INITIALIZED,
             )
         return when (state) {
             is TdApi.AuthorizationStateReady -> AuthStatus(
@@ -153,6 +170,14 @@ internal class TdlibSession(
             is TdApi.AuthorizationStateWaitPhoneNumber -> AuthStatus(
                 state = if (authorizationInProgress) AuthFlowState.WAITING_PHONE_NUMBER else AuthFlowState.DISCONNECTED,
             )
+            is TdApi.AuthorizationStateWaitEmailAddress -> AuthStatus(
+                state = AuthFlowState.WAITING_EMAIL_ADDRESS,
+                safeDetail = "Telegram email address required",
+            )
+            is TdApi.AuthorizationStateWaitEmailCode -> AuthStatus(
+                state = AuthFlowState.WAITING_EMAIL_CODE,
+                safeDetail = "Telegram email verification code required",
+            )
             is TdApi.AuthorizationStateWaitCode -> AuthStatus(
                 state = AuthFlowState.WAITING_CODE,
                 safeDetail = "Telegram verification code required",
@@ -161,6 +186,21 @@ internal class TdlibSession(
                 state = AuthFlowState.WAITING_PASSWORD,
                 safeDetail = "Telegram two-step verification password required",
             )
+            is TdApi.AuthorizationStateWaitRegistration -> AuthStatus(
+                state = AuthFlowState.UNAVAILABLE,
+                safeDetail = "This phone number is not registered with Telegram; FCG does not create new Telegram accounts",
+                unavailableReason = AuthUnavailableReason.ACCOUNT_NOT_REGISTERED,
+            )
+            is TdApi.AuthorizationStateWaitOtherDeviceConfirmation -> AuthStatus(
+                state = AuthFlowState.UNAVAILABLE,
+                safeDetail = "Telegram requested QR confirmation on another device; use phone number sign-in",
+                unavailableReason = AuthUnavailableReason.QR_CONFIRMATION_REQUIRED,
+            )
+            is TdApi.AuthorizationStateWaitPremiumPurchase -> AuthStatus(
+                state = AuthFlowState.UNAVAILABLE,
+                safeDetail = "Telegram requested a Premium purchase to continue sign-in; FCG does not require or initiate Telegram Premium purchases",
+                unavailableReason = AuthUnavailableReason.PREMIUM_PURCHASE_REQUIRED,
+            )
             is TdApi.AuthorizationStateLoggingOut,
             is TdApi.AuthorizationStateClosing,
             is TdApi.AuthorizationStateClosed,
@@ -168,10 +208,12 @@ internal class TdlibSession(
             is TdApi.AuthorizationStateWaitTdlibParameters -> AuthStatus(
                 state = AuthFlowState.UNAVAILABLE,
                 safeDetail = "The Telegram session is initializing",
+                unavailableReason = AuthUnavailableReason.INITIALIZING,
             )
             else -> AuthStatus(
                 state = AuthFlowState.UNAVAILABLE,
                 safeDetail = "This Telegram authorization step is not supported by FCG",
+                unavailableReason = AuthUnavailableReason.UNSUPPORTED_STATE,
             )
         }
     }
@@ -229,37 +271,68 @@ internal class TdlibSession(
     suspend fun listChatIds(): Set<Long> {
         val ids = LinkedHashSet<Long>()
         ids += chats.keys
-        for (list in listOf(TdApi.ChatListMain(), TdApi.ChatListArchive())) {
-            var lastSize = -1
-            var noProgress = 0
-            var page = 0
-            while (page < MAX_LOAD_CHAT_PAGES) {
-                page++
-                try {
-                    request(TdApi.LoadChats(list, LOAD_CHATS_PAGE_SIZE))
-                } catch (e: Throwable) {
-                    if (TdlibErrors.isNotFound(e)) break
-                    throw e
-                }
-                val loaded = try {
-                    request(TdApi.GetChats(list, GET_CHATS_LIMIT)) as? TdApi.Chats
-                } catch (e: Throwable) {
-                    if (TdlibErrors.isNotFound(e)) null else throw e
-                }
-                if (loaded != null) {
-                    ids += loaded.chatIds.toList()
-                }
-                ids += chats.keys
-                if (ids.size == lastSize) {
-                    noProgress++
-                    if (noProgress >= 3) break
-                } else {
-                    lastSize = ids.size
-                    noProgress = 0
-                }
+        val lists = listOf(
+            "main" to TdApi.ChatListMain(),
+            "archive" to TdApi.ChatListArchive(),
+        )
+        for ((label, list) in lists) {
+            try {
+                loadChatIdsFromList(label, list, ids)
+                TdlibDiagnostics.stage(logger, "chat_list_$label", "ok")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Throwable) {
+                TdlibDiagnostics.stage(logger, "chat_list_$label", "failed", e)
+                if (TdlibErrors.isSessionAuthFailure(e)) throw e
+                // A single chat-list failure must not hide Saved Messages or the other list.
             }
         }
         return ids
+    }
+
+    private suspend fun loadChatIdsFromList(
+        label: String,
+        list: TdApi.ChatList,
+        ids: MutableSet<Long>,
+    ) {
+        var lastSize = -1
+        var noProgress = 0
+        var page = 0
+        var loadExhausted = false
+        while (page < MAX_LOAD_CHAT_PAGES) {
+            page++
+            if (!loadExhausted) {
+                try {
+                    request(TdApi.LoadChats(list, LOAD_CHATS_PAGE_SIZE))
+                } catch (e: Throwable) {
+                    if (TdlibErrors.isNotFound(e)) {
+                        // LoadChats returns not-found once the list is fully loaded or absent.
+                        // The cached GetChats result is still useful, so query it below.
+                        loadExhausted = true
+                        TdlibDiagnostics.stage(logger, "chat_list_${label}_load", "not_found")
+                    } else {
+                        throw e
+                    }
+                }
+            }
+            val loaded = try {
+                request(TdApi.GetChats(list, GET_CHATS_LIMIT)) as? TdApi.Chats
+            } catch (e: Throwable) {
+                if (TdlibErrors.isNotFound(e)) null else throw e
+            }
+            if (loaded != null) {
+                ids += loaded.chatIds.toList()
+            }
+            ids += chats.keys
+            if (loadExhausted) break
+            if (ids.size == lastSize) {
+                noProgress++
+                if (noProgress >= 3) break
+            } else {
+                lastSize = ids.size
+                noProgress = 0
+            }
+        }
     }
 
     suspend fun loadSavedMessagesTopics(): List<TdApi.SavedMessagesTopic> {
@@ -287,20 +360,82 @@ internal class TdlibSession(
         return savedTopics.values.sortedByDescending { it.order }
     }
 
-    suspend fun downloadFile(fileId: Int, timeoutMillis: Long = DOWNLOAD_TIMEOUT_MILLIS): TdApi.File {
+    fun resolveApprovedDownload(rawPath: String?): TdlibResolvedPath = approvedRoots.resolve(rawPath)
+
+    suspend fun downloadFile(fileId: Int, timeoutMillis: Long = downloadTimeoutMillis): TdApi.File {
         val initial = request(TdApi.GetFile(fileId)) as? TdApi.File
             ?: throw TdlibUnavailableException("Telegram file metadata is unavailable")
-        if (initial.local?.isDownloadingCompleted == true) return initial
-        request(TdApi.DownloadFile(fileId, DOWNLOAD_PRIORITY, 0, 0, false))
-        return withTimeout<TdApi.File>(timeoutMillis) {
+        if (initial.local?.isDownloadingCompleted == true) {
+            when (val resolved = approvedRoots.resolve(initial.local?.path)) {
+                is TdlibResolvedPath.Approved -> return initial
+                is TdlibResolvedPath.Rejected -> {
+                    TdlibDiagnostics.download(
+                        logger,
+                        "download_file",
+                        "local_path_rejected",
+                        resolved.reason.name,
+                    )
+                    if (!isRecoverableRejectedPath(initial, resolved.reason)) return initial
+                }
+            }
+        }
+        // A completed local location can be stale (for example TDLib's upload staging file was
+        // removed after sending) or missing from FCG's approved storage roots. Ask TDLib to
+        // download again; TDLib rechecks the local location asynchronously and re-fetches from the
+        // server when the stale file is missing. While TDLib still reports a recoverable stale
+        // path, keep polling within the bounded timeout; a clearly unsafe path is returned at once
+        // so the gateway rejects it.
+        val response = request(TdApi.DownloadFile(fileId, DOWNLOAD_PRIORITY, 0, 0, false))
+        if (response is TdApi.File && response.local?.isDownloadingCompleted == true) {
+            when (val resolved = approvedRoots.resolve(response.local?.path)) {
+                is TdlibResolvedPath.Approved -> return response
+                is TdlibResolvedPath.Rejected -> {
+                    TdlibDiagnostics.download(
+                        logger,
+                        "download_file",
+                        "local_path_rejected",
+                        resolved.reason.name,
+                    )
+                    if (!isRecoverableRejectedPath(response, resolved.reason)) return response
+                }
+            }
+        }
+        var lastCompleted: TdApi.File? = null
+        val completed = withTimeoutOrNull<TdApi.File>(timeoutMillis) {
             while (true) {
                 val current = request(TdApi.GetFile(fileId)) as? TdApi.File
                     ?: throw TdlibUnavailableException("Telegram file metadata is unavailable")
-                if (current.local?.isDownloadingCompleted == true) return@withTimeout current
-                delay(FILE_POLL_INTERVAL_MILLIS)
+                if (current.local?.isDownloadingCompleted == true) {
+                    when (val resolved = approvedRoots.resolve(current.local?.path)) {
+                        is TdlibResolvedPath.Approved -> return@withTimeoutOrNull current
+                        is TdlibResolvedPath.Rejected -> {
+                            lastCompleted = current
+                            if (!isRecoverableRejectedPath(current, resolved.reason)) {
+                                return@withTimeoutOrNull current
+                            }
+                        }
+                    }
+                }
+                delay(downloadPollIntervalMillis)
             }
             @Suppress("UNREACHABLE_CODE")
             throw TdlibTimeoutException("Telegram download did not complete")
+        }
+        return completed ?: lastCompleted ?: throw TdlibTimeoutException("Telegram download did not complete")
+    }
+
+    private fun isRecoverableRejectedPath(file: TdApi.File, reason: TdlibPathRejection): Boolean {
+        val rawPath = file.local?.path
+        return when (reason) {
+            TdlibPathRejection.MISSING,
+            TdlibPathRejection.BLANK,
+            -> true
+            TdlibPathRejection.OUTSIDE_APP_STORAGE -> approvedRoots.isInsideStaleDirectory(rawPath)
+            TdlibPathRejection.NOT_ABSOLUTE,
+            TdlibPathRejection.TRAVERSAL,
+            TdlibPathRejection.SYMLINK,
+            TdlibPathRejection.NOT_REGULAR_FILE,
+            -> false
         }
     }
 
@@ -516,6 +651,8 @@ internal class TdlibSession(
             is TdApi.AuthorizationStateWaitPhoneNumber -> {
                 // Keep the in-progress flag so the UI can continue the explicit authorization flow.
             }
+            is TdApi.AuthorizationStateWaitEmailAddress,
+            is TdApi.AuthorizationStateWaitEmailCode,
             is TdApi.AuthorizationStateWaitCode,
             is TdApi.AuthorizationStateWaitPassword,
             -> authorizationInProgress = true
@@ -557,7 +694,7 @@ internal class TdlibSession(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val DB_KEY_ALIAS = "tdlib_database_key_v1"
         const val DB_KEY_BYTES = 32
         const val LOAD_CHATS_PAGE_SIZE = 100
@@ -567,7 +704,7 @@ internal class TdlibSession(
         const val MAX_TOPIC_LOAD_PAGES = 50
         const val DOWNLOAD_PRIORITY = 1
         const val FILE_POLL_INTERVAL_MILLIS = 500L
-        const val DOWNLOAD_TIMEOUT_MILLIS = 60L * 60L * 1_000L
+        const val DEFAULT_DOWNLOAD_TIMEOUT_MILLIS = 60L * 60L * 1_000L
         const val SEND_TIMEOUT_MILLIS = 60L * 60L * 1_000L
         const val CLOSE_TIMEOUT_MILLIS = 10_000L
         const val PARAMETERS_TIMEOUT_MILLIS = 10_000L

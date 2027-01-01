@@ -16,6 +16,7 @@ import com.google.common.truth.Truth.assertThat
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class TelegramGatewayContractTest {
@@ -101,10 +102,39 @@ class TelegramGatewayContractTest {
         val unconfigured = UnconfiguredTelegramGateway()
         val status = unconfigured.authStatus().getOrNull()
         assertThat(status?.state).isEqualTo(AuthFlowState.UNAVAILABLE)
+        assertThat(status?.unavailableReason).isEqualTo(AuthUnavailableReason.NOT_CONFIGURED)
+        assertThat(status?.safeDetail).contains("not configured")
         assertThat(unconfigured.beginAuthorization().errorOrNull()?.category).isEqualTo(ErrorCategory.AUTH_REQUIRED)
         assertThat(unconfigured.listDestinations().errorOrNull()?.category).isEqualTo(ErrorCategory.AUTH_REQUIRED)
         assertThat(unconfigured.uploadOriginal(uploadRequest(byteArrayOf(1, 2, 3))).errorOrNull()?.category)
             .isEqualTo(ErrorCategory.AUTH_REQUIRED)
+    }
+
+    @Test
+    fun unconfiguredGatewayReportsStructuredInvalidConfigurationReasonWithoutLeakingValues() = runTest {
+        val detail = "This build contains invalid Telegram API credentials."
+        val unconfigured = UnconfiguredTelegramGateway(
+            unavailableDetail = detail,
+            unavailableReason = AuthUnavailableReason.INVALID_CONFIGURATION,
+        )
+        val status = unconfigured.authStatus().getOrNull()
+        assertThat(status?.state).isEqualTo(AuthFlowState.UNAVAILABLE)
+        assertThat(status?.unavailableReason).isEqualTo(AuthUnavailableReason.INVALID_CONFIGURATION)
+        assertThat(status?.safeDetail).isEqualTo(detail)
+        assertThat(unconfigured.beginAuthorization().errorOrNull()?.safeDetail).isEqualTo(detail)
+    }
+
+    @Test
+    fun structuredUnavailableReasonIsOnlyAcceptedForUnavailableStatus() {
+        assertThrows(IllegalArgumentException::class.java) {
+            AuthStatus(
+                state = AuthFlowState.CONNECTED,
+                unavailableReason = AuthUnavailableReason.NOT_CONFIGURED,
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            UnconfiguredTelegramGateway(unavailableReason = AuthUnavailableReason.QR_CONFIRMATION_REQUIRED)
+        }
     }
 
     @Test
@@ -155,6 +185,38 @@ class TelegramGatewayContractTest {
             .isEqualTo(ErrorCategory.AUTH_REQUIRED)
         assertThat(fake.logout().getOrNull()?.state).isEqualTo(AuthFlowState.DISCONNECTED)
         assertThat(fake.listDestinations().errorOrNull()?.category).isEqualTo(ErrorCategory.AUTH_REQUIRED)
+    }
+
+    @Test
+    fun emailVerificationFlowRejectsBadInputsAndNeverEchoesThem() = runTest {
+        val syntheticPhone = "+10000000002"
+        val syntheticEmail = "synthetic@example.com"
+        val syntheticEmailCode = "24680"
+        val syntheticCode = "13579"
+        val fake = InMemoryTelegramGateway(
+            destinations = listOf(destination()),
+            timeProvider = clock,
+            requireEmailVerification = true,
+            expectedEmailCode = syntheticEmailCode,
+            expectedCode = syntheticCode,
+            initiallyConnected = false,
+        )
+        assertThat(fake.beginAuthorization().getOrNull()?.state).isEqualTo(AuthFlowState.WAITING_PHONE_NUMBER)
+        val phoneResult = fake.submitPhoneNumber(syntheticPhone)
+        assertThat(phoneResult.getOrNull()?.state).isEqualTo(AuthFlowState.WAITING_EMAIL_ADDRESS)
+        val badEmail = fake.submitEmailAddress("not-an-email")
+        assertThat(badEmail.errorOrNull()?.category).isEqualTo(ErrorCategory.AUTH_REQUIRED)
+        assertThat(badEmail.toString()).doesNotContain("not-an-email")
+        val emailResult = fake.submitEmailAddress(syntheticEmail)
+        assertThat(emailResult.getOrNull()?.state).isEqualTo(AuthFlowState.WAITING_EMAIL_CODE)
+        assertThat(emailResult.toString()).doesNotContain(syntheticEmail)
+        val badEmailCode = fake.submitEmailCode("00000")
+        assertThat(badEmailCode.errorOrNull()?.category).isEqualTo(ErrorCategory.AUTH_REQUIRED)
+        assertThat(badEmailCode.toString()).doesNotContain("00000")
+        val emailCodeResult = fake.submitEmailCode(syntheticEmailCode)
+        assertThat(emailCodeResult.getOrNull()?.state).isEqualTo(AuthFlowState.WAITING_CODE)
+        assertThat(emailCodeResult.toString()).doesNotContain(syntheticEmailCode)
+        assertThat(fake.submitVerificationCode(syntheticCode).getOrNull()?.state).isEqualTo(AuthFlowState.CONNECTED)
     }
 
     @Test
@@ -338,5 +400,29 @@ class TelegramGatewayContractTest {
         assertThat(download).isNotNull()
         assertThat(download!!.bytesWritten).isEqualTo(original.size.toLong())
         assertThat(sink.toByteArray().toList()).isEqualTo(original.toList())
+    }
+
+    @Test
+    fun archiveRemoteItemRequiresFileReferenceWhenAvailable() {
+        val reference = RemoteReference(
+            destinationId = destinationId,
+            remotePeerId = "private-channel-1",
+            remoteMessageId = "message-1",
+            remoteFileReference = null,
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            ArchiveRemoteItem(reference = reference, remoteAvailable = true)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ArchiveRemoteItem(reference = reference.copy(remoteFileReference = "  "), remoteAvailable = true)
+        }
+        val unavailable = ArchiveRemoteItem(reference = reference, remoteAvailable = false)
+        assertThat(unavailable.remoteAvailable).isFalse()
+        val available = ArchiveRemoteItem(
+            reference = reference.copy(remoteFileReference = "file-1"),
+            remoteAvailable = true,
+        )
+        assertThat(available.remoteAvailable).isTrue()
+        assertThat(available.reference.remoteFileReference).isEqualTo("file-1")
     }
 }

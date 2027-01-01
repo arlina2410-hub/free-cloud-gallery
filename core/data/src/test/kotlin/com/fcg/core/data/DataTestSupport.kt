@@ -37,6 +37,7 @@ import com.fcg.core.telegramapi.RemoteAvailabilityStatus
 import com.fcg.core.telegramapi.RemoteUploadReceipt
 import com.fcg.core.telegramapi.RemoteUploadRequest
 import com.fcg.core.telegramapi.TelegramGateway
+import com.fcg.core.telegramapi.ThumbnailReceipt
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -320,6 +321,12 @@ class HookedTelegramGateway(
     override suspend fun submitPhoneNumber(phoneNumber: String): GatewayResult<AuthStatus> =
         delegate.submitPhoneNumber(phoneNumber)
 
+    override suspend fun submitEmailAddress(emailAddress: String): GatewayResult<AuthStatus> =
+        delegate.submitEmailAddress(emailAddress)
+
+    override suspend fun submitEmailCode(code: String): GatewayResult<AuthStatus> =
+        delegate.submitEmailCode(code)
+
     override suspend fun submitVerificationCode(code: String): GatewayResult<AuthStatus> =
         delegate.submitVerificationCode(code)
 
@@ -365,6 +372,12 @@ class HookedTelegramGateway(
         afterDownloadOriginal?.invoke()
         return result
     }
+
+    override suspend fun downloadThumbnail(
+        reference: com.fcg.core.model.RemoteReference,
+        sink: OutputStream,
+        onProgress: (bytesTransferred: Long) -> Unit,
+    ): GatewayResult<ThumbnailReceipt> = delegate.downloadThumbnail(reference, sink, onProgress)
 
     override suspend fun enumerateDestination(
         destinationId: DestinationId,

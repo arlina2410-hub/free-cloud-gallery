@@ -6,6 +6,7 @@ import com.fcg.core.model.DestinationId
 import com.fcg.core.model.ErrorCategory
 import com.fcg.core.model.RemoteFileMetadata
 import com.fcg.core.model.RemoteReference
+import com.fcg.core.model.RemoteThumbnailInfo
 import com.fcg.core.model.Sha256
 import com.fcg.core.model.TimeProvider
 import java.io.ByteArrayInputStream
@@ -25,6 +26,8 @@ class InMemoryTelegramGateway(
     private val timeProvider: TimeProvider = TimeProvider { System.currentTimeMillis() },
     private val expectedCode: String? = null,
     private val expectedPassword: String? = null,
+    private val requireEmailVerification: Boolean = false,
+    private val expectedEmailCode: String? = null,
     private val pageSize: Int = 50,
     initiallyConnected: Boolean = false,
 ) : TelegramGateway {
@@ -33,6 +36,7 @@ class InMemoryTelegramGateway(
     private val temporaryClientTokens = HashMap<String, String>()
     private val scriptedUploadOutcomes = ArrayDeque<GatewayError?>()
     private val scriptedDownloadOutcomes = ArrayDeque<GatewayError?>()
+    private val scriptedThumbnailOutcomes = ArrayDeque<GatewayError?>()
     private val availabilityOverrides = HashMap<String, RemoteAvailabilityStatus>()
     private var authState: AuthFlowState =
         if (initiallyConnected) AuthFlowState.CONNECTED else AuthFlowState.DISCONNECTED
@@ -40,6 +44,10 @@ class InMemoryTelegramGateway(
     private var verifiedPhoneToken: String? = null
 
     var loseNextUploadResponse: Boolean = false
+    var failNextLogout: GatewayError? = null
+    var logoutCouldNotBeConfirmed: Boolean = false
+    var logoutCallCount: Int = 0
+        private set
     var tamperNextUploadReceiptSha: Boolean = false
     var corruptNextDownloadBytes: Boolean = false
     var injectZeroLengthReadOnNextDownload: Boolean = false
@@ -52,6 +60,8 @@ class InMemoryTelegramGateway(
     var storedUploadCount: Int = 0
         private set
     var downloadCallCount: Int = 0
+        private set
+    var thumbnailDownloadCallCount: Int = 0
         private set
     var deleteCallCount: Int = 0
         private set
@@ -75,6 +85,10 @@ class InMemoryTelegramGateway(
         scriptedDownloadOutcomes.addLast(error)
     }
 
+    fun failNextThumbnail(error: GatewayError) {
+        scriptedThumbnailOutcomes.addLast(error)
+    }
+
     fun setAvailability(reference: RemoteReference, status: RemoteAvailabilityStatus) {
         availabilityOverrides[key(reference.destinationId, reference.remotePeerId, reference.remoteMessageId)] = status
     }
@@ -83,6 +97,15 @@ class InMemoryTelegramGateway(
 
     fun storedBytesFor(reference: RemoteReference): ByteArray? =
         stored[key(reference.destinationId, reference.remotePeerId, reference.remoteMessageId)]?.bytes?.copyOf()
+
+    fun storedThumbnailBytesFor(reference: RemoteReference): ByteArray? =
+        stored[key(reference.destinationId, reference.remotePeerId, reference.remoteMessageId)]?.thumbnail?.bytes?.copyOf()
+
+    fun removeThumbnail(reference: RemoteReference) {
+        val itemKey = key(reference.destinationId, reference.remotePeerId, reference.remoteMessageId)
+        val item = stored[itemKey] ?: return
+        stored[itemKey] = item.copy(thumbnail = null)
+    }
 
     private fun key(destinationId: DestinationId, peerId: String, messageId: String): String =
         "${destinationId.value}\u0000$peerId\u0000$messageId"
@@ -126,6 +149,45 @@ class InMemoryTelegramGateway(
         }
         // Only a transient boolean marker is kept; the supplied value is never stored or echoed.
         verifiedPhoneToken = "phone-entered"
+        authState = if (requireEmailVerification) {
+            AuthFlowState.WAITING_EMAIL_ADDRESS
+        } else {
+            AuthFlowState.WAITING_CODE
+        }
+        return GatewayResult.Success(
+            AuthStatus(
+                authState,
+                safeDetail = if (requireEmailVerification) "Email address required" else "Verification code required",
+            ),
+        )
+    }
+
+    override suspend fun submitEmailAddress(emailAddress: String): GatewayResult<AuthStatus> {
+        if (authState != AuthFlowState.WAITING_EMAIL_ADDRESS) {
+            return GatewayResult.Failure(
+                GatewayError(ErrorCategory.AUTH_REQUIRED, safeDetail = "Authorization is not waiting for an email address"),
+            )
+        }
+        if (emailAddress.isBlank() || !emailAddress.contains("@")) {
+            return GatewayResult.Failure(
+                GatewayError(ErrorCategory.AUTH_REQUIRED, safeDetail = "Email address input was rejected"),
+            )
+        }
+        authState = AuthFlowState.WAITING_EMAIL_CODE
+        return GatewayResult.Success(AuthStatus(authState, safeDetail = "Email verification code required"))
+    }
+
+    override suspend fun submitEmailCode(code: String): GatewayResult<AuthStatus> {
+        if (authState != AuthFlowState.WAITING_EMAIL_CODE) {
+            return GatewayResult.Failure(
+                GatewayError(ErrorCategory.AUTH_REQUIRED, safeDetail = "Authorization is not waiting for an email code"),
+            )
+        }
+        if (code.isBlank() || (expectedEmailCode != null && code != expectedEmailCode)) {
+            return GatewayResult.Failure(
+                GatewayError(ErrorCategory.AUTH_REQUIRED, safeDetail = "Email verification input was rejected"),
+            )
+        }
         authState = AuthFlowState.WAITING_CODE
         return GatewayResult.Success(AuthStatus(authState, safeDetail = "Verification code required"))
     }
@@ -172,9 +234,26 @@ class InMemoryTelegramGateway(
     }
 
     override suspend fun logout(): GatewayResult<AuthStatus> {
+        logoutCallCount++
+        // Local session teardown always happens, even when remote logout is reported as failed.
         authState = AuthFlowState.DISCONNECTED
         verifiedPhoneToken = null
-        return GatewayResult.Success(AuthStatus(authState))
+        failNextLogout?.let { error ->
+            failNextLogout = null
+            return GatewayResult.Failure(error)
+        }
+        val unconfirmed = logoutCouldNotBeConfirmed
+        logoutCouldNotBeConfirmed = false
+        return GatewayResult.Success(
+            AuthStatus(
+                state = authState,
+                safeDetail = if (unconfirmed) {
+                    "Local Telegram session cleared; remote logout could not be confirmed"
+                } else {
+                    null
+                },
+            ),
+        )
     }
 
     override suspend fun listDestinations(): GatewayResult<List<BackupDestination>> {
@@ -292,6 +371,14 @@ class InMemoryTelegramGateway(
             marker = request.marker,
             clientToken = request.clientToken,
             uploadedAtMillis = timeProvider.nowMillis(),
+            thumbnail = request.thumbnail?.let { preview ->
+                StoredThumbnail(
+                    bytes = preview.bytes.copyOf(),
+                    mimeType = preview.mimeType,
+                    width = preview.width,
+                    height = preview.height,
+                )
+            },
         )
         stored[key(item.destinationId, item.remotePeerId, item.remoteMessageId)] = item
         temporaryClientTokens[clientTokenKey(item.destinationId, item.remotePeerId, item.clientToken)] = key(
@@ -385,6 +472,39 @@ class InMemoryTelegramGateway(
         }
     }
 
+    override suspend fun downloadThumbnail(
+        reference: RemoteReference,
+        sink: OutputStream,
+        onProgress: (bytesTransferred: Long) -> Unit,
+    ): GatewayResult<ThumbnailReceipt> {
+        thumbnailDownloadCallCount++
+        requireConnected()?.let { return it }
+        val storedItem = stored[key(reference.destinationId, reference.remotePeerId, reference.remoteMessageId)]
+            ?: return GatewayResult.Failure(
+                GatewayError(ErrorCategory.REMOTE_UNAVAILABLE, safeDetail = "Remote item not found"),
+            )
+        scriptedThumbnailOutcomes.removeFirstOrNull()?.let { return GatewayResult.Failure(it) }
+        val thumbnail = storedItem.thumbnail
+            ?: return GatewayResult.Failure(
+                GatewayError(
+                    ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                    safeDetail = "This remote item has no preview thumbnail",
+                ),
+            )
+        sink.write(thumbnail.bytes)
+        sink.flush()
+        onProgress(thumbnail.bytes.size.toLong())
+        return GatewayResult.Success(
+            ThumbnailReceipt(
+                bytesWritten = thumbnail.bytes.size.toLong(),
+                mimeType = thumbnail.mimeType,
+                width = thumbnail.width,
+                height = thumbnail.height,
+                sha256 = Sha256.hex(thumbnail.bytes),
+            ),
+        )
+    }
+
     override suspend fun enumerateDestination(
         destinationId: DestinationId,
         pageToken: String?,
@@ -420,6 +540,16 @@ class InMemoryTelegramGateway(
                 sizeBytes = item.sizeBytes,
                 uploadedAtMillis = item.uploadedAtMillis,
                 remoteAvailable = true,
+                thumbnail = item.thumbnail?.let { preview ->
+                    RemoteThumbnailInfo(
+                        width = preview.width,
+                        height = preview.height,
+                        mimeType = preview.mimeType,
+                        sizeBytes = preview.bytes.size.toLong(),
+                        downloadable = true,
+                        hasInlinePreview = false,
+                    )
+                },
             )
         }
         return GatewayResult.Success(ArchivePage(items = items, nextPageToken = next))
@@ -461,6 +591,7 @@ class InMemoryTelegramGateway(
         val marker: String,
         val clientToken: String,
         val uploadedAtMillis: Long,
+        val thumbnail: StoredThumbnail? = null,
     ) {
         fun reference(): RemoteReference = RemoteReference(
             destinationId = destinationId,
@@ -479,4 +610,11 @@ class InMemoryTelegramGateway(
             storedMarker = marker,
         )
     }
+
+    private data class StoredThumbnail(
+        val bytes: ByteArray,
+        val mimeType: String,
+        val width: Int,
+        val height: Int,
+    )
 }

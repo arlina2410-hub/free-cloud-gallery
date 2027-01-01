@@ -1,6 +1,7 @@
 package com.fcg.core.telegramtdlib
 
 import com.fcg.core.model.ErrorCategory
+import com.fcg.core.model.PreviewThumbnail
 import com.fcg.core.model.RestoreFileNamePolicy
 import com.fcg.core.telegramapi.ContentStreamProvider
 import kotlinx.coroutines.CancellationException
@@ -122,6 +123,40 @@ internal class TdlibUploadStager(
             )
         }
         return StagedFile(target, total, sha256)
+    }
+
+    /**
+     * Writes the optional derived preview into the same unique upload directory so cleanup after
+     * the send removes both files. The preview is never used as the original document.
+     */
+    fun stageThumbnail(staged: StagedFile, thumbnail: PreviewThumbnail): File? {
+        val directory = staged.file.parentFile ?: return null
+        val extension = when (thumbnail.mimeType) {
+            PreviewThumbnail.MIME_JPEG -> ".jpg"
+            PreviewThumbnail.MIME_WEBP -> ".webp"
+            else -> return null
+        }
+        // Use a unique preview name so an original file named like the preview prefix can never
+        // be overwritten or confused with the derived preview.
+        var target: File
+        do {
+            target = File(directory, "fcg-preview-${UUID.randomUUID()}$extension")
+        } while (target.exists())
+        return try {
+            FileOutputStream(target).use { output ->
+                output.write(thumbnail.bytes)
+                output.flush()
+            }
+            if (target.isFile && target.length() == thumbnail.bytes.size.toLong()) {
+                target
+            } else {
+                target.delete()
+                null
+            }
+        } catch (_: Exception) {
+            target.delete()
+            null
+        }
     }
 
     fun cleanup(staged: StagedFile) {

@@ -261,6 +261,7 @@ class IntegrityAndCopySemanticsTest {
             destinationId = DestinationId("dest-1"),
             remotePeerId = "peer-1",
             remoteMessageId = "remote-message-1",
+            remoteFileReference = "remote-file-1",
             remoteFileSizeBytes = 500,
         )
         val record = ArchiveReconstructionPolicy.recordFromMarker(
@@ -291,6 +292,22 @@ class IntegrityAndCopySemanticsTest {
             now,
         )
         assertThat(wrongDestination).isNull()
+        val missingFileReference = ArchiveReconstructionPolicy.recordFromMarker(
+            marker,
+            reference.copy(remoteFileReference = null),
+            DestinationId("dest-1"),
+            now,
+            now,
+        )
+        assertThat(missingFileReference).isNull()
+        val blankFileReference = ArchiveReconstructionPolicy.recordFromMarker(
+            marker,
+            reference.copy(remoteFileReference = "   "),
+            DestinationId("dest-1"),
+            now,
+            now,
+        )
+        assertThat(blankFileReference).isNull()
     }
 
     @Test
