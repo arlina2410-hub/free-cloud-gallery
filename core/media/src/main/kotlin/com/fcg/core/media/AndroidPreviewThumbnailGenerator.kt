@@ -80,8 +80,8 @@ class AndroidPreviewThumbnailGenerator(
     }
 
     private fun compressBounded(transformed: Bitmap): PreviewThumbnail? {
+        var current = transformed
         try {
-            var current = transformed
             var dimension = maxDimension
             val minimumDimension = minOf(MIN_FALLBACK_DIMENSION, maxDimension)
             while (dimension >= minimumDimension) {
@@ -108,6 +108,7 @@ class AndroidPreviewThumbnailGenerator(
             }
             return null
         } finally {
+            if (current !== transformed && !current.isRecycled) current.recycle()
             if (!transformed.isRecycled) transformed.recycle()
         }
     }

@@ -1357,7 +1357,11 @@ class TdlibTelegramGatewayTest {
     @Test
     fun `thumbnail download fetches only the preview file and accepts database directory paths`() = runBlocking {
         val originalBytes = "full original photo".toByteArray()
-        val thumbnailBytes = "thumb".toByteArray()
+        val thumbnailBytes = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
+            0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
+            0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        )
         val databaseDirectory = harness.storage.databaseDirectory.apply { mkdirs() }
         val thumbnailLocal = File(databaseDirectory, "thumb.jpg").apply { writeBytes(thumbnailBytes) }
         val thumbnail = TdlibTestData.thumbnail(
@@ -1404,6 +1408,66 @@ class TdlibTelegramGatewayTest {
         // The full original file identifier is never requested for preview retrieval.
         assertTrue(harness.client.sent<TdApi.GetFile>().all { it.fileId == 901 })
         assertTrue(harness.client.sent<TdApi.DownloadFile>().all { it.fileId == 901 })
+        assertTrue(harness.client.sent<TdApi.GetFile>().none { it.fileId == 55 })
+    }
+
+    @Test
+    fun `thumbnail download rejects non-image downloaded and inline preview bytes`() = runBlocking {
+        val originalBytes = "full original photo".toByteArray()
+        val filesDirectory = harness.storage.filesDirectory.apply { mkdirs() }
+        val originalLocal = File(filesDirectory, "original.jpg").apply { writeBytes(originalBytes) }
+        val badPreviewBytes = "not an image".toByteArray()
+        val badThumbnailLocal = File(filesDirectory, "bad-thumb.jpg").apply { writeBytes(badPreviewBytes) }
+        val badThumbnail = TdlibTestData.thumbnail(
+            fileId = 902,
+            width = 90,
+            height = 60,
+            sizeBytes = badPreviewBytes.size.toLong(),
+            localPath = badThumbnailLocal.absolutePath,
+            format = TdApi.ThumbnailFormatJpeg(),
+        )
+        val message = TdlibTestData.documentMessage(
+            661,
+            TdlibTestData.SELF_CHAT_ID,
+            TdlibTestData.marker(),
+            fileId = 55,
+            sizeBytes = originalBytes.size.toLong(),
+            localPath = originalLocal.absolutePath,
+            thumbnail = badThumbnail,
+        )
+        backend.messages[661] = message
+        val document = (message.content as TdApi.MessageDocument).document
+        backend.files[55] = document.document
+        backend.files[902] = badThumbnail.file
+        val reference = RemoteReference(
+            destinationId = TdlibTestData.destinationId(TdlibTestData.SELF_CHAT_ID),
+            remotePeerId = TdlibTestData.SELF_CHAT_ID.toString(),
+            remoteMessageId = "661",
+            remoteFileReference = "55",
+            remoteFileSizeBytes = originalBytes.size.toLong(),
+        )
+        val sink = ByteArrayOutputStream()
+        val downloadedFailure = harness.gateway.downloadThumbnail(reference, sink).failure()
+        assertEquals(ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE, downloadedFailure.category)
+        assertEquals(0, sink.size())
+
+        val badInlineMessage = TdlibTestData.documentMessage(
+            662,
+            TdlibTestData.SELF_CHAT_ID,
+            TdlibTestData.marker(),
+            fileId = 55,
+            sizeBytes = originalBytes.size.toLong(),
+            localPath = originalLocal.absolutePath,
+            minithumbnail = TdApi.Minithumbnail(32, 24, badPreviewBytes),
+        )
+        backend.messages[662] = badInlineMessage
+        backend.files[55] = (badInlineMessage.content as TdApi.MessageDocument).document.document
+        val inlineSink = ByteArrayOutputStream()
+        val inlineFailure = harness.gateway
+            .downloadThumbnail(reference.copy(remoteMessageId = "662"), inlineSink)
+            .failure()
+        assertEquals(ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE, inlineFailure.category)
+        assertEquals(0, inlineSink.size())
         assertTrue(harness.client.sent<TdApi.GetFile>().none { it.fileId == 55 })
     }
 

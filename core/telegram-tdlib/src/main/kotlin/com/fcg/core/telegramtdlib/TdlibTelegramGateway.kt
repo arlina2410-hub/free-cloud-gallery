@@ -562,12 +562,19 @@ class TdlibTelegramGateway internal constructor(
                         ),
                     )
                 }
+                val inlineMime = sniffImageMime(inline.data)
+                    ?: return@guarded GatewayResult.Failure(
+                        GatewayError(
+                            category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                            safeDetail = "The remote preview is not a supported image",
+                        ),
+                    )
                 sink.write(inline.data)
                 onProgress(inline.data.size.toLong())
                 return@guarded GatewayResult.Success(
                     ThumbnailReceipt(
                         bytesWritten = inline.data.size.toLong(),
-                        mimeType = sniffImageMime(inline.data) ?: "image/jpeg",
+                        mimeType = inlineMime,
                         width = inline.width,
                         height = inline.height,
                         sha256 = sha256Hex(inline.data),
@@ -634,6 +641,31 @@ class TdlibTelegramGateway internal constructor(
         ) {
             return@guarded integrityFailure("The downloaded preview size differs from Telegram's thumbnail metadata")
         }
+        val sniffedMime = try {
+            candidate.inputStream().use { input ->
+                val header = ByteArray(IMAGE_SNIFF_BYTES)
+                var read = 0
+                while (read < header.size) {
+                    val count = input.read(header, read, header.size - read)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    read += count
+                }
+                sniffImageMime(if (read == header.size) header else header.copyOf(read))
+            }
+        } catch (_: Exception) {
+            return@guarded GatewayResult.Failure(
+                GatewayError(
+                    category = ErrorCategory.TRANSIENT_SERVICE,
+                    safeDetail = "The downloaded Telegram preview could not be read",
+                ),
+            )
+        } ?: return@guarded GatewayResult.Failure(
+            GatewayError(
+                category = ErrorCategory.UNSUPPORTED_OR_MISSING_TYPE,
+                safeDetail = "The remote preview is not a supported image",
+            ),
+        )
         val digest = MessageDigest.getInstance("SHA-256")
         var total = 0L
         var tooLarge = false
@@ -690,7 +722,7 @@ class TdlibTelegramGateway internal constructor(
         GatewayResult.Success(
             ThumbnailReceipt(
                 bytesWritten = total,
-                mimeType = thumbnailFormatMime(thumbnail.format) ?: "image/jpeg",
+                mimeType = sniffedMime,
                 width = thumbnail.width.takeIf { it > 0 },
                 height = thumbnail.height.takeIf { it > 0 },
                 sha256 = sha256,
@@ -1602,6 +1634,7 @@ class TdlibTelegramGateway internal constructor(
         const val MAX_RECONCILE_TOPIC_ATTEMPTS = 20
         const val DOWNLOAD_BUFFER_SIZE = 64 * 1024
         const val MAX_THUMBNAIL_DOWNLOAD_BYTES = 512L * 1024L
+        const val IMAGE_SNIFF_BYTES = 16
         const val STAGE_DOWNLOAD_ORIGINAL = "download_original"
         const val STAGE_DOWNLOAD_THUMBNAIL = "download_thumbnail"
         val MAX_STANDARD_FILE_BYTES: Long = 2_000L * 1024L * 1024L
